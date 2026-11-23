@@ -5,6 +5,10 @@
 //!   4. `multiring-body`   — `tokio-multiring` (`io_uring`) + `multiring-axum` (`ureq-proto`), standard `axum::body::Body`
 //!   5. `multiring-direct` — `tokio-multiring` (`io_uring`) + `multiring-axum` (`ureq-proto`), `DirectWrite` + `send_zc`
 //!
+//! `--sidecar` runs stacks 4 and 5 with the rings beside Tokio's own mio
+//! driver (`MultiRing::sidecar`) instead of as the runtime's I/O driver, which
+//! isolates what the reactor seam itself contributes.
+//!
 //! Supports both pure in-memory HTTP (`--mode mem`, serving static 4K/16M
 //! responses compatible with `s3/examples/load`) and real S3 (`--mode s3`,
 //! using `TokioStore` across modes 1-3 and `MultiRingStore` for mode 4).
@@ -385,6 +389,7 @@ fn main() -> io::Result<()> {
     let mut window = 4;
     let mut zero_copy = ZeroCopy::Never;
     let mut worker_local = false;
+    let mut sidecar = false;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -398,6 +403,7 @@ fn main() -> io::Result<()> {
             "--workers" => workers = Some(args.next().unwrap().parse().unwrap()),
             "--window" => window = args.next().unwrap().parse().unwrap(),
             "--worker-local" => worker_local = true,
+            "--sidecar" => sidecar = true,
             "--zero-copy" => {
                 zero_copy = match args.next().as_deref() {
                     Some("never") => ZeroCopy::Never,
@@ -420,14 +426,15 @@ fn main() -> io::Result<()> {
     if window == 0 {
         return Err(io::Error::other("--window must be positive"));
     }
-    if !stack.starts_with("multiring-") && (worker_local || zero_copy != ZeroCopy::Never) {
+    if !stack.starts_with("multiring-") && (worker_local || sidecar || zero_copy != ZeroCopy::Never)
+    {
         return Err(io::Error::other(
-            "--worker-local and --zero-copy require multiring-body or multiring-direct",
+            "--worker-local, --sidecar and --zero-copy require multiring-body or multiring-direct",
         ));
     }
     let plan = build_plan(domains, workers)?;
     eprintln!(
-        "stack={stack} mode={mode} workers={} window={window} zero_copy={zero_copy:?} worker_local={worker_local}",
+        "stack={stack} mode={mode} workers={} window={window} zero_copy={zero_copy:?} worker_local={worker_local} sidecar={sidecar}",
         plan.worker_count()
     );
     let listener = TcpListener::bind(&listen)?;
@@ -473,16 +480,23 @@ fn main() -> io::Result<()> {
                 }
             }
             let mut builder = tokio::runtime::Builder::new_multi_thread();
-            builder.enable_time();
-            let multiring = MultiRing::install(
-                &mut builder,
-                tokio_multiring::Config {
-                    buffers: Some(pool.clone()),
-                    ..Default::default()
-                },
-            );
+            let rings = tokio_multiring::Config {
+                buffers: Some(pool.clone()),
+                ..Default::default()
+            };
+            let installed = if sidecar {
+                builder.enable_all();
+                None
+            } else {
+                builder.enable_time();
+                Some(MultiRing::install(&mut builder, rings.clone()))
+            };
             let rt = plan.build(&mut builder)?;
             rt.block_on(async move {
+                let multiring = match installed {
+                    Some(multiring) => multiring,
+                    None => MultiRing::sidecar(rings).await?,
+                };
                 let app = if mode == "mem" {
                     mem_router(MemState {
                         payload: Bytes::from(vec![0x42u8; mem_size]),

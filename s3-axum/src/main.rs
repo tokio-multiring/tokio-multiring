@@ -12,9 +12,10 @@ use s3_axum::{
 use tokio_multiring::{BufferPool, DiskConfig, Domain, Hyperthreads, MultiRing, Plan};
 
 const USAGE: &str = "\
-usage: s3-axum --runtime multiring|tokio|tokio-uring --root DIR [--root DIR ...] [options]
+usage: s3-axum --runtime multiring|multiring-sidecar|tokio|tokio-uring --root DIR [--root DIR ...] [options]
 
   --runtime MODE        multiring   (tokio-multiring io_uring + multiring-axum/ureq-proto)
+                        multiring-sidecar (the same, with the rings beside Tokio's mio/epoll driver)
                         tokio       (standard Tokio mio/epoll + axum::serve + spawn_blocking)
                         tokio-uring (mainline Tokio io-uring fs + axum::serve/Hyper) [multiring]
   --root DIR            directory the buckets live in (repeatable for striping)
@@ -40,6 +41,7 @@ usage: s3-axum --runtime multiring|tokio|tokio-uring --root DIR [--root DIR ...]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RuntimeKind {
     MultiRing,
+    MultiRingSidecar,
     Tokio,
     TokioUring,
 }
@@ -104,12 +106,13 @@ impl Options {
                 "--runtime" => {
                     opts.runtime = match args.next().as_deref() {
                         Some("multiring") => RuntimeKind::MultiRing,
+                        Some("multiring-sidecar") => RuntimeKind::MultiRingSidecar,
                         Some("tokio") => RuntimeKind::Tokio,
                         Some("tokio-uring") => RuntimeKind::TokioUring,
                         _ => {
-                            return Err(
-                                "--runtime must be `multiring`, `tokio`, or `tokio-uring`".into()
-                            );
+                            return Err("--runtime must be `multiring`, `multiring-sidecar`, \
+                                        `tokio`, or `tokio-uring`"
+                                .into());
                         }
                     };
                 }
@@ -226,13 +229,12 @@ fn run(opts: Options) -> std::io::Result<()> {
     };
 
     match opts.runtime {
-        RuntimeKind::MultiRing => {
+        RuntimeKind::MultiRing | RuntimeKind::MultiRingSidecar => {
             let buffers = match opts.small_pages {
                 true => BufferPool::without_huge_pages(opts.buffer_size, opts.buffers)?,
                 false => BufferPool::new(opts.buffer_size, opts.buffers)?,
             };
             let mut builder = tokio::runtime::Builder::new_multi_thread();
-            builder.enable_time();
             let rings = tokio_multiring::Config {
                 buffers: Some(buffers),
                 disk: opts.polled.then(|| DiskConfig {
@@ -242,10 +244,21 @@ fn run(opts: Options) -> std::io::Result<()> {
                 }),
                 ..tokio_multiring::Config::default()
             };
-            let multiring = MultiRing::install(&mut builder, rings);
+            let sidecar = opts.runtime == RuntimeKind::MultiRingSidecar;
+            let installed = if sidecar {
+                builder.enable_all();
+                None
+            } else {
+                builder.enable_time();
+                Some(MultiRing::install(&mut builder, rings.clone()))
+            };
             let runtime = plan.build(&mut builder)?;
 
             runtime.block_on(async {
+                let multiring = match installed {
+                    Some(multiring) => multiring,
+                    None => MultiRing::sidecar(rings).await?,
+                };
                 let store = MultiRingStore::open(
                     multiring.clone(),
                     &opts.roots,
@@ -262,8 +275,13 @@ fn run(opts: Options) -> std::io::Result<()> {
                 };
                 Server::new(multiring, http_cfg)?.listen(listener, app);
                 log::info!(
-                    "s3-axum [multiring] serving {roots_display:?} on http://{address} \
+                    "s3-axum [{}] serving {roots_display:?} on http://{address} \
                      ({workers} workers in {domains} domains, {}, {})",
+                    if sidecar {
+                        "multiring-sidecar"
+                    } else {
+                        "multiring"
+                    },
                     if opts.polled {
                         "polled disk I/O"
                     } else {

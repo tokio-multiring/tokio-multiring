@@ -39,29 +39,47 @@ struct RunningServer {
 
 impl RunningServer {
     fn start_multiring(roots: &[PathBuf], zero_copy: ZeroCopy) -> Self {
-        Self::start_multiring_backend(roots, zero_copy, false)
+        Self::start_multiring_backend(roots, zero_copy, false, false)
+    }
+
+    /// With the rings beside Tokio's own I/O driver.
+    fn start_multiring_sidecar(roots: &[PathBuf], zero_copy: ZeroCopy) -> Self {
+        Self::start_multiring_backend(roots, zero_copy, false, true)
     }
 
     fn start_multiring_with_tokio_store(roots: &[PathBuf]) -> Self {
-        Self::start_multiring_backend(roots, ZeroCopy::Never, true)
+        Self::start_multiring_backend(roots, ZeroCopy::Never, true, false)
     }
 
-    fn start_multiring_backend(roots: &[PathBuf], zero_copy: ZeroCopy, tokio_store: bool) -> Self {
+    fn start_multiring_backend(
+        roots: &[PathBuf],
+        zero_copy: ZeroCopy,
+        tokio_store: bool,
+        sidecar: bool,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let pool = BufferPool::without_huge_pages(64 * 1024, 32).unwrap();
         let mut builder = Builder::new_multi_thread();
-        builder.worker_threads(2).enable_time();
-        let multiring = MultiRing::install(
-            &mut builder,
-            tokio_multiring::Config {
-                buffers: Some(pool),
-                ..Default::default()
-            },
-        );
+        builder.worker_threads(2);
+        let rings = tokio_multiring::Config {
+            buffers: Some(pool),
+            ..Default::default()
+        };
+        let installed = if sidecar {
+            builder.enable_all();
+            None
+        } else {
+            builder.enable_time();
+            Some(MultiRing::install(&mut builder, rings.clone()))
+        };
         let rt = builder.build().unwrap();
         let roots = roots.to_vec();
         rt.block_on(async move {
+            let multiring = match installed {
+                Some(multiring) => multiring,
+                None => MultiRing::sidecar(rings).await.unwrap(),
+            };
             let backend = if tokio_store {
                 Backend::Tokio(TokioStore::open(&roots, 16 * 1024, 64 * 1024, false, 4).unwrap())
             } else {
@@ -394,6 +412,15 @@ fn cleanup(roots: &[PathBuf]) {
 fn multiring_runtime_suite() {
     let roots = scratch_roots("multiring", 2);
     let server = RunningServer::start_multiring(&roots, ZeroCopy::Always);
+    run_suite(&server);
+    drop(server);
+    cleanup(&roots);
+}
+
+#[test]
+fn multiring_sidecar_runtime_suite() {
+    let roots = scratch_roots("multiring-sidecar", 2);
+    let server = RunningServer::start_multiring_sidecar(&roots, ZeroCopy::Always);
     run_suite(&server);
     drop(server);
     cleanup(&roots);
