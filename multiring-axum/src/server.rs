@@ -46,6 +46,8 @@ const BAD_REQUEST: &[u8] =
     b"HTTP/1.1 400 Bad Request\r\nconnection: close\r\ncontent-length: 0\r\n\r\n";
 const HEAD_TOO_LARGE: &[u8] = b"HTTP/1.1 431 Request Header Fields Too Large\r\n\
     connection: close\r\ncontent-length: 0\r\n\r\n";
+const INTERNAL_ERROR: &[u8] =
+    b"HTTP/1.1 500 Internal Server Error\r\nconnection: close\r\ncontent-length: 0\r\n\r\n";
 
 /// Which clients get zero-copy sends on [`BodySink::send_zero_copy`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -295,6 +297,10 @@ where
     S: Service<Request<Body>, Response = Response<Body>, Error = Infallible>,
 {
     let mut reply = Reply::new()?;
+    // A HEAD or CONNECT request can be framed with a body like any other.
+    // Its bytes are that body, to be read or discarded, and never the start
+    // of the next request.
+    reply.force_recv_body();
     let head = loop {
         match reply.try_request(conn.pending()) {
             Ok((used, Some(request))) => {
@@ -437,6 +443,14 @@ async fn respond(
 ) -> Result<bool, Fatal> {
     let (mut parts, mut body) = response.into_parts();
 
+    // A 204 has no content and says nothing about any. A handler that
+    // attached a body to one gets the status and its other headers sent.
+    if parts.status == StatusCode::NO_CONTENT {
+        parts.headers.remove(header::CONTENT_LENGTH);
+        parts.headers.remove(header::TRANSFER_ENCODING);
+        body = Body::empty();
+    }
+
     let direct = body
         .downcast_ref::<DirectResponseBody>()
         .and_then(DirectResponseBody::take_writer);
@@ -464,17 +478,30 @@ async fn respond(
     }
 
     let head = Response::from_parts(parts, ());
-    let mut head_writer = reply.provide(head)?;
+    let mut head_writer = match reply.provide(head) {
+        Ok(head_writer) => head_writer,
+        // What the handler returned cannot be put on the wire: a final
+        // status below 200, say, or headers that contradict each other.
+        // Nothing has been sent yet, so the client can be told.
+        Err(error) => {
+            log::error!("response cannot be sent: {error}");
+            refuse(conn, INTERNAL_ERROR).await?;
+            return Ok(false);
+        }
+    };
     while !head_writer.is_finished() {
         let output = conn.output()?;
         let stuck = output.is_empty();
-        let used = head_writer.write(output.spare_capacity_mut())?;
-        output.grow(used);
-        if used == 0 {
-            if stuck {
-                return Err(io::Error::other("response head does not fit output buffer").into());
+        match head_writer.write(output.spare_capacity_mut()) {
+            Ok(used) => output.grow(used),
+            // The next header line does not fit in what is left of the
+            // buffer: send what is there and go on in an empty one.
+            Err(ureq_proto::Error::OutputOverflow) if !stuck => conn.flush().await?,
+            Err(ureq_proto::Error::OutputOverflow) => {
+                let too_long = "a response header line is longer than the head buffer";
+                return Err(io::Error::other(too_long).into());
             }
-            conn.flush().await?;
+            Err(error) => return Err(error.into()),
         }
     }
 

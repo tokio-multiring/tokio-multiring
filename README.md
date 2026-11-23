@@ -192,6 +192,7 @@ The workspace uses a Tokio fork and two vendored dependency patches.
 - **Linux with `io_uring` only.**
 - **Multi-threaded runtime without `block_in_place`:** each ring is `SINGLE_ISSUER` and tied to its worker thread; use `spawn_blocking` instead. This holds in both modes.
 - **No `tokio::signal` or `tokio::process` with `MultiRing::install`:** Tokio's mio/epoll driver is not constructed on such a runtime, so APIs that require it panic. With `MultiRing::sidecar` they work as usual.
+- **`multiring-axum` is HTTP/1.1 request and response only:** no upgrades (`WebSocketUpgrade`, `CONNECT` tunnels), no `ConnectInfo`, no response trailers, no graceful shutdown handle, and no timeout on a body that a client sends slowly (only on an idle connection, when `idle_timeout` is set).
 - **Registered buffers & `RLIMIT_MEMLOCK`:** large buffer pools require an adequate `ulimit -l` (e.g. `unlimited`).
 - **Polled disk rings (`--polled`):** require `O_DIRECT` on a block device/filesystem with poll queues (e.g. NVMe with `nvme.poll_queues=N`, or `null_blk` with `poll_queues`).
 

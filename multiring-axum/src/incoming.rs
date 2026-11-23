@@ -479,6 +479,51 @@ const STREAM_CHUNK: usize = 16 * 1024;
 
 type ReadFut = Pin<Box<dyn Future<Output = (Option<Result<Bytes, io::Error>>, ConnSlot)> + Send>>;
 
+/// The request read half while a read future has it. It goes back to the
+/// slot when the future is done with it, and also when the future is
+/// dropped part of the way: the server needs it to send the response.
+struct Loan {
+    slot: ConnSlot,
+    active: Option<Box<ActiveConn>>,
+}
+
+impl Loan {
+    /// Reads the next piece of the body, or `None` at its end.
+    async fn read(&mut self) -> Option<Result<Bytes, io::Error>> {
+        if let Err(error) = self.slot.accept_continue().await {
+            return Some(Err(match error {
+                BodyError::Io(error) => error,
+                BodyError::Malformed(error) => io::Error::new(io::ErrorKind::InvalidData, error),
+            }));
+        }
+        let active = self.active.as_deref_mut().expect("held until dropped");
+        // A read that is dropped may have taken bytes off the socket that
+        // nobody accounted for. The connection counts as broken until the
+        // read has come back.
+        active.io_error = true;
+        let mut buf = BytesMut::zeroed(STREAM_CHUNK);
+        match read_body_into(&mut active.conn, &mut active.body, &mut buf).await {
+            Ok(read) => {
+                active.io_error = false;
+                buf.truncate(read);
+                (read > 0).then(|| Ok(buf.freeze()))
+            }
+            Err(BodyError::Io(error)) => Some(Err(error)),
+            Err(BodyError::Malformed(error)) => {
+                Some(Err(io::Error::new(io::ErrorKind::InvalidData, error)))
+            }
+        }
+    }
+}
+
+impl Drop for Loan {
+    fn drop(&mut self) {
+        if let Some(active) = self.active.take() {
+            self.slot.put(active);
+        }
+    }
+}
+
 enum IncomingState {
     Idle(ConnSlot),
     Reading(ReadFut),
@@ -566,36 +611,15 @@ impl http_body::Body for MultiRingIncoming {
                     }
 
                     // Need async I/O (accept 100-continue and/or recv from socket).
+                    let mut loan = Loan {
+                        slot,
+                        active: Some(active),
+                    };
                     let fut: ReadFut = Box::pin(async move {
-                        if let Err(err) = slot.accept_continue().await {
-                            slot.put(active);
-                            let io_err = match err {
-                                BodyError::Io(e) => e,
-                                BodyError::Malformed(e) => {
-                                    io::Error::new(io::ErrorKind::InvalidData, e)
-                                }
-                            };
-                            return (Some(Err(io_err)), slot);
-                        }
-                        let body = &mut active.body;
-                        let mut buf = BytesMut::zeroed(STREAM_CHUNK);
-                        let res = match read_body_into(&mut active.conn, body, &mut buf).await {
-                            Ok(0) => None,
-                            Ok(n) => {
-                                buf.truncate(n);
-                                Some(Ok(buf.freeze()))
-                            }
-                            Err(BodyError::Io(e)) => {
-                                active.io_error = true;
-                                Some(Err(e))
-                            }
-                            Err(BodyError::Malformed(e)) => {
-                                active.io_error = true;
-                                Some(Err(io::Error::new(io::ErrorKind::InvalidData, e)))
-                            }
-                        };
-                        slot.put(active);
-                        (res, slot)
+                        let item = loan.read().await;
+                        let slot = loan.slot.clone();
+                        drop(loan);
+                        (item, slot)
                     });
                     self.state = IncomingState::Reading(fut);
                 }

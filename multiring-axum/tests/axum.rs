@@ -1287,3 +1287,131 @@ fn terminal_request_error_closes_even_if_failed_body_is_retained() {
     assert_eq!(read_response(&mut next).2, b"next");
     release.notify_one();
 }
+
+/// A handler that gives up on a slow request body still gets its response
+/// to the client.
+#[test]
+fn response_survives_a_cancelled_request_body_read() {
+    let router = Router::new().route(
+        "/slow",
+        post(|body: Body| async move {
+            let collected = tokio::time::timeout(
+                Duration::from_millis(100),
+                http_body_util::BodyExt::collect(body),
+            )
+            .await;
+            match collected {
+                Ok(_) => StatusCode::OK,
+                Err(_) => StatusCode::REQUEST_TIMEOUT,
+            }
+        }),
+    );
+    let h = Harness::start(router, ZeroCopy::Never, None);
+
+    let mut s = h.connect();
+    s.write_all(b"POST /slow HTTP/1.1\r\nhost: test\r\ncontent-length: 10\r\n\r\n012")
+        .unwrap();
+    let (status, head, _) = read_response(&mut s);
+    assert_eq!(status, 408);
+    assert!(head.to_ascii_lowercase().contains("connection: close"));
+}
+
+/// A response head larger than the head buffer is sent in pieces.
+#[test]
+fn response_head_larger_than_the_head_buffer() {
+    let router = Router::new().route(
+        "/cookies",
+        get(|| async {
+            let mut response = "ok".into_response();
+            for index in 0..64 {
+                let cookie = format!("c{index}={}", "v".repeat(200));
+                response
+                    .headers_mut()
+                    .append(header::SET_COOKIE, cookie.parse().unwrap());
+            }
+            response
+        }),
+    );
+    let h = Harness::start(router, ZeroCopy::Never, None);
+
+    let mut s = h.connect();
+    s.write_all(b"GET /cookies HTTP/1.1\r\nhost: test\r\n\r\n")
+        .unwrap();
+    let (status, head, body) = read_response(&mut s);
+    assert_eq!(status, 200);
+    assert_eq!(head.matches("set-cookie: ").count(), 64);
+    assert_eq!(body, b"ok");
+}
+
+/// The body of a HEAD request is content, not the next request.
+#[test]
+fn head_request_body_is_not_parsed_as_a_request() {
+    let router = Router::new()
+        .route("/item", get(|| async { "item" }))
+        .route("/smuggled", get(|| async { "smuggled" }));
+    let h = Harness::start(router, ZeroCopy::Never, None);
+
+    let smuggled = "GET /smuggled HTTP/1.1\r\nhost: test\r\n\r\n";
+    let request = format!(
+        "HEAD /item HTTP/1.1\r\nhost: test\r\ncontent-length: {}\r\n\r\n{smuggled}",
+        smuggled.len()
+    );
+    let mut s = h.connect();
+    s.write_all(request.as_bytes()).unwrap();
+    s.set_read_timeout(Some(Duration::from_millis(300)))
+        .unwrap();
+
+    let mut received = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        match s.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => received.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
+    let received = String::from_utf8(received).unwrap();
+    assert_eq!(received.matches("HTTP/1.1 ").count(), 1, "{received}");
+    assert!(!received.contains("smuggled"), "{received}");
+}
+
+/// A 204 goes out without the body a handler attached to it.
+#[test]
+fn no_content_response_drops_a_body() {
+    let router = Router::new()
+        .route("/empty", get(|| async { (StatusCode::NO_CONTENT, "x") }))
+        .route("/ping", get(|| async { "pong" }));
+    let h = Harness::start(router, ZeroCopy::Never, None);
+
+    let mut s = h.connect();
+    s.write_all(b"GET /empty HTTP/1.1\r\nhost: test\r\n\r\n")
+        .unwrap();
+    let head = read_head(&mut s);
+    assert!(head.starts_with("HTTP/1.1 204"), "{head}");
+    assert!(!head.to_ascii_lowercase().contains("content-length"));
+
+    s.write_all(b"GET /ping HTTP/1.1\r\nhost: test\r\n\r\n")
+        .unwrap();
+    let (status, _, body) = read_response(&mut s);
+    assert_eq!(status, 200);
+    assert_eq!(body, b"pong");
+}
+
+/// A response that cannot be put on the wire becomes a 500, not a closed
+/// connection.
+#[test]
+fn unsendable_response_becomes_a_server_error() {
+    let router = Router::new().route(
+        "/early",
+        get(|| async { (StatusCode::SWITCHING_PROTOCOLS, "x") }),
+    );
+    let h = Harness::start(router, ZeroCopy::Never, None);
+
+    let mut s = h.connect();
+    s.write_all(b"GET /early HTTP/1.1\r\nhost: test\r\n\r\n")
+        .unwrap();
+    let (status, head, _) = read_response(&mut s);
+    assert_eq!(status, 500);
+    assert!(head.to_ascii_lowercase().contains("connection: close"));
+}
