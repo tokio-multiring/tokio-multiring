@@ -76,6 +76,13 @@ jobs:
           ulimit -l
           cargo test --workspace --no-fail-fast
 
+      - name: Run core tests with the rings as a sidecar
+        env:
+          MULTIRING_MODE: sidecar
+        run: |
+          sudo prlimit --pid=$$ --memlock=unlimited
+          cargo test -p tokio-multiring --no-fail-fast
+
       - name: Unmount polled scratch filesystem
         if: always()
         run: |

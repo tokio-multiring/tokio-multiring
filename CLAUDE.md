@@ -46,6 +46,11 @@ RUSTDOCFLAGS="--cfg tokio_unstable -D warnings" cargo doc --offline --workspace 
 - `--cfg tokio_unstable` comes from `.cargo/config.toml`. rustdoc needs it in
   `RUSTDOCFLAGS` as shown.
 - Run all of the above before publishing changes.
+- The root crate's tests that do not depend on how the rings are driven build
+  their runtime through `tests/support`. `MULTIRING_MODE=sidecar cargo test
+  --offline -p tokio-multiring` runs them with the rings as a sidecar. Run
+  both. `tests/runtime.rs` is reactor mode only, `tests/sidecar.rs` sidecar
+  only.
 - Concurrency bugs here have shown up at rates near 1 in 100. Before calling
   such a change verified, loop the affected test binaries (they are in
   `target/{debug,release}/deps/`) at least 30 times in both profiles. A new
@@ -65,7 +70,9 @@ RUSTDOCFLAGS="--cfg tokio_unstable -D warnings" cargo doc --offline --workspace 
 ## Layout
 
 ```
-src/reactor.rs   MultiRing and its `Reactor` impl for tokio, per-worker `Worker`, the turn loop, sleeping, watches, disk rings
+src/multiring.rs          MultiRing, per-worker `Worker`, slots, the turn loop, reaping, disk rings, shutdown: all that both modes share
+src/multiring/reactor.rs  reactor mode (`MultiRing::install`): the `Reactor` impl for tokio, sleeping in the ring, watches for tokio's sockets
+src/multiring/sidecar.rs  sidecar mode (`MultiRing::sidecar`): the per-worker driver task, woken by its worker's tasks and through tokio's own driver
 src/landing.rs   arbitration between a future and the reactor (read its module docs first)
 src/op.rs        Operation enum (one variant per kind of I/O), Op future, Completion
 src/ops.rs       the public operations on MultiRing
@@ -106,6 +113,21 @@ s3-axum/src/main.rs              CLI launching --runtime multiring|tokio|tokio-u
   it on a runtime builder. Tokio's own mio/epoll driver is not constructed, so
   there is no epoll and `tokio::signal` and `tokio::process` panic on such a
   runtime.
+- The same rings can run beside tokio's own driver instead (Louis,
+  2026-11-23): `MultiRing::sidecar(config).await` on a running runtime. It
+  is the pre-seam architecture, kept as a second mode because it needs only
+  the worker-local APIs and so shows what the seam adds. Tokio keeps epoll
+  for sleeping and for its sockets. Each worker has a worker-local task
+  that drives its ring, woken by the worker's tasks when they queue
+  operations and by tokio's driver when the ring's descriptor is readable.
+  There is no before-steal hook: the fork runs worker-local tasks when a
+  worker runs out of other work (the moment the hook ran) and every so many
+  tasks on a busy worker, which the hook never covered. With the hook, a
+  worker that never idled left its last operations queued for good, one
+  run in ten of `busy_worker_still_flushes`. What differs between
+  the modes is in `src/multiring/{reactor,sidecar}.rs`; the rest is shared.
+  The bullets below about sleeping, watches and flushing describe reactor
+  mode.
 - One ring per worker, and each worker sleeps in its own
   (`io_uring_enter` with a wait). Another thread wakes it by writing to the
   worker's eventfd, which a read on the ring is waiting on. One sleeping
@@ -170,6 +192,12 @@ s3-axum/src/main.rs              CLI launching --runtime multiring|tokio|tokio-u
 
 ## Rules that are easy to break
 
+- **In sidecar mode, nothing submits for a worker that goes to sleep.** It
+  sleeps in tokio's driver, not in its ring. Whatever a turn queues itself
+  (the disk ring's poll being re-armed while reaping, say) has to be
+  submitted before the turn's caller returns: `Worker::turn_and_flush`. A
+  disk completion that never woke its worker, once in ten runs, came from
+  this.
 - **An SQE may point at heap memory an operation owns, never at the
   `Operation` value itself.** Slots move when the slot vector grows.
 - **Never take a pool buffer while holding one.** Take all you need at once
