@@ -31,14 +31,14 @@
 
 mod buffers;
 mod landing;
+mod multiring;
 mod net;
 mod op;
 mod ops;
 mod plan;
-mod reactor;
 
 pub use buffers::{BufferPool, FixedBuf};
+pub use multiring::{Config, DiskConfig, MultiRing, before_steal};
 pub use net::{TcpListener, TcpStream};
 pub use ops::{FileStat, Reclaim, Reclaimed, Release, Segment};
 pub use plan::{Domain, Hyperthreads, Plan};
-pub use reactor::{Config, DiskConfig, MultiRing, before_steal};

@@ -12,8 +12,8 @@ use tokio::sync::oneshot;
 
 use crate::buffers::FixedBuf;
 use crate::landing::{Landing, TaskRef};
+use crate::multiring::{MultiRing, Ticket};
 use crate::ops::{Reclaimed, Segment};
-use crate::reactor::{MultiRing, Ticket};
 
 /// An operation and everything the kernel needs kept alive while it runs.
 ///

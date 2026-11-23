@@ -13,8 +13,8 @@ use std::sync::Arc;
 use socket2::{Domain, Protocol, SockRef, Socket, Type};
 
 use crate::buffers::FixedBuf;
+use crate::multiring::MultiRing;
 use crate::ops::{Reclaim, Segment};
-use crate::reactor::MultiRing;
 
 /// A TCP socket that listens for connections.
 pub struct TcpListener {

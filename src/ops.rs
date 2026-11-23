@@ -10,8 +10,8 @@ use bytes::Bytes;
 use tokio::sync::oneshot;
 
 use crate::buffers::FixedBuf;
+use crate::multiring::MultiRing;
 use crate::op::{Message, Op, Operation};
-use crate::reactor::MultiRing;
 
 impl MultiRing {
     /// Completes after one round trip through a ring, doing no I/O.
