@@ -126,6 +126,81 @@ fn a_socket_can_be_dropped_away_from_its_ring() {
     });
 }
 
+/// Dropping a listener frees its port there and then, as it does on tokio's
+/// own driver: the task that dropped it can bind the port again.
+#[test]
+fn a_dropped_listener_frees_its_port_at_once() {
+    let (runtime, _multiring) = runtime(2, Config::default());
+    runtime.block_on(async {
+        tokio::spawn(async {
+            for _ in 0..100 {
+                let listener = TcpListener::bind(loopback()).await.unwrap();
+                let address = listener.local_addr().unwrap();
+                drop(listener);
+                TcpListener::bind(address)
+                    .await
+                    .expect("the port was still taken");
+            }
+        })
+        .await
+        .unwrap();
+    });
+}
+
+/// The peer of a dropped stream sees it end without the worker that dropped
+/// it having to get back to its ring first.
+#[test]
+fn a_dropped_stream_is_closed_at_once() {
+    let (runtime, _multiring) = runtime(2, Config::default());
+    runtime.block_on(async {
+        tokio::spawn(async {
+            let listener = TcpListener::bind(loopback()).await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let (ended, end) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let mut peer = std::net::TcpStream::connect(address).unwrap();
+                let read = std::io::Read::read(&mut peer, &mut [0u8; 1]).unwrap();
+                ended.send(read).unwrap();
+            });
+            let (stream, _) = listener.accept().await.unwrap();
+            drop(stream);
+            // The worker stays here, off its ring, until the peer has seen
+            // the end of the stream.
+            let read = end
+                .recv_timeout(Duration::from_secs(5))
+                .expect("the stream was still open");
+            assert_eq!(read, 0);
+        })
+        .await
+        .unwrap();
+    });
+}
+
+/// A stream dropped before its worker has got to its ring even once, with
+/// the socket already writable, is still closed: ending the watch has to
+/// work on a poll whose first report is on its way.
+#[test]
+fn a_stream_dropped_right_after_accept_is_closed() {
+    let (runtime, _multiring) = runtime(2, Config::default());
+    runtime.block_on(async {
+        let listener = TcpListener::bind(loopback()).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let peer = tokio::task::spawn_blocking(move || {
+            let mut peer = std::net::TcpStream::connect(address).unwrap();
+            peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            std::io::Read::read(&mut peer, &mut [0u8; 1])
+        });
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            drop(stream);
+        })
+        .await
+        .unwrap();
+        let read = peer.await.unwrap().expect("the stream was never closed");
+        assert_eq!(read, 0);
+    });
+}
+
 /// The same task uses a socket of tokio's and operations of the multiring,
 /// which then share a ring.
 #[test]

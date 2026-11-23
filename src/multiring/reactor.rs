@@ -85,8 +85,9 @@ impl Sleeper {
 
 /// A file that the runtime registered, watched by a multishot poll.
 struct Watch {
-    /// The worker's own descriptor for the file.
-    file: OwnedFd,
+    /// The worker's own descriptor for the file, until the registration
+    /// ends.
+    file: Option<OwnedFd>,
     events: u32,
     readiness: Readiness,
     /// Set when the registration has ended. The entry stays until the
@@ -461,7 +462,7 @@ impl Worker {
             });
             let (generation, entry) = &mut watches.entries[index as usize];
             *entry = Some(Watch {
-                file,
+                file: Some(file),
                 events,
                 readiness,
                 ended: false,
@@ -479,7 +480,8 @@ impl Worker {
             let watches = self.seat().watches.borrow();
             let (_, watch) = &watches.entries[key_of(token)];
             let watch = watch.as_ref().expect("a watch that is in place");
-            opcode::PollAdd::new(types::Fd(watch.file.as_raw_fd()), watch.events)
+            let file = watch.file.as_ref().expect("a watch that has not ended");
+            opcode::PollAdd::new(types::Fd(file.as_raw_fd()), watch.events)
                 .multi(true)
                 .build()
                 .user_data(token)
@@ -494,23 +496,36 @@ impl Worker {
         }
     }
 
-    /// Ends the watch `token`, if it is still there.
+    /// Ends the watch `token`, if it is still there, and lets go of its
+    /// file before returning.
+    ///
+    /// The owner of a socket expects closing it to take effect at once: the
+    /// peer sees the end of the stream, and a listener's port is free to
+    /// bind again. For that the worker's own descriptor has to go, and so
+    /// does the kernel's hold on the file through the poll, which lasts
+    /// until the removal has been submitted.
     pub(super) fn unwatch(&self, token: u64) {
-        let watching = {
+        let file = {
             let mut watches = self.seat().watches.borrow_mut();
             match watches.entries.get_mut(key_of(token)) {
                 Some((generation, Some(watch))) if *generation == generation_of(token) => {
                     watch.ended = true;
-                    true
+                    watch.file.take()
                 }
-                _ => false,
+                _ => None,
             }
         };
-        if watching {
-            let entry = opcode::PollRemove::new(token).build().user_data(DETACHED);
-            // If this cannot be queued, the poll and the worker's descriptor
-            // for the file last until the file itself is done for.
-            let _ = self.push(&entry);
+        if file.is_some() {
+            // A cancel, not a poll removal: the removal gives up with
+            // EALREADY on a poll that has a report on its way, which then
+            // stays for as long as the file does, and keeps the file open.
+            // A cancel marks the poll, and the report ends it.
+            let entry = opcode::AsyncCancel::new(token).build().user_data(DETACHED);
+            // If this cannot be queued, the poll lasts until the file itself
+            // is done for.
+            if self.push(&entry).is_ok() {
+                self.enter();
+            }
         }
     }
 
