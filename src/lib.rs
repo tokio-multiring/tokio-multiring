@@ -1,11 +1,19 @@
-//! An io_uring reactor that drives a tokio runtime, with one ring per
-//! worker thread.
+//! Per-worker io_uring rings for a multi-threaded tokio runtime, driven in
+//! one of two ways.
 //!
-//! The runtime's own I/O driver is not used. A worker with nothing to run
-//! sleeps in its ring, the sockets and other I/O resources of tokio are
-//! watched by the rings, and the operations of a [`MultiRing`] go straight
-//! onto the ring of the worker that starts them. [`before_steal`] flushes a
-//! worker's ring whenever it runs out of local work. Timers stay with tokio.
+//! With [`MultiRing::install`] the rings are the runtime's I/O driver, and
+//! tokio's own is not used. A worker with nothing to run sleeps in its ring,
+//! the sockets and other I/O resources of tokio are watched by the rings,
+//! and the operations of a [`MultiRing`] go straight onto the ring of the
+//! worker that starts them. Timers stay with tokio.
+//!
+//! With [`MultiRing::sidecar`] the rings run beside tokio's own I/O driver,
+//! which keeps doing all it does on any runtime. Only the operations of the
+//! [`MultiRing`] use io_uring. A worker-local task on each worker submits
+//! what the worker's tasks have queued, and takes the ring's completions in
+//! when tokio's driver finds the ring readable.
+//!
+//! The operations are the same in both.
 //!
 //! A [`Plan`] pins every thread of the runtime to a CPU as it starts. With
 //! [`Config::disk`], each worker also gets a polled ring for `O_DIRECT` file
@@ -27,7 +35,23 @@
 //! # }
 //! ```
 //!
-//! Requires the `io-reactor-wl` tokio fork (`tokio-multiring/tokio`) and `--cfg tokio_unstable`.
+//! As a sidecar:
+//!
+//! ```
+//! # fn main() -> std::io::Result<()> {
+//! let runtime = tokio::runtime::Builder::new_multi_thread()
+//!     .enable_all()
+//!     .build()?;
+//! runtime.block_on(async {
+//!     let multiring = tokio_multiring::MultiRing::sidecar(Default::default()).await?;
+//!     tokio::spawn(async move { multiring.nop().await }).await?
+//! })
+//! # }
+//! ```
+//!
+//! Requires the `io-reactor-wl` tokio fork (`tokio-multiring/tokio`) and
+//! `--cfg tokio_unstable`. The sidecar uses only that fork's worker-local
+//! tasks, not its reactor seam.
 
 mod buffers;
 mod landing;
@@ -38,7 +62,7 @@ mod ops;
 mod plan;
 
 pub use buffers::{BufferPool, FixedBuf};
-pub use multiring::{Config, DiskConfig, MultiRing, before_steal};
+pub use multiring::{Config, DiskConfig, MultiRing};
 pub use net::{TcpListener, TcpStream};
 pub use ops::{FileStat, Reclaim, Reclaimed, Release, Segment};
 pub use plan::{Domain, Hyperthreads, Plan};

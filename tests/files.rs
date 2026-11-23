@@ -5,12 +5,13 @@ use std::sync::Arc;
 
 use tokio_multiring::{Config, MultiRing};
 
-/// A runtime of two workers that a multiring drives, and the multiring.
+mod support;
+
+/// A runtime of two workers and a multiring on it.
 fn runtime(config: Config) -> (tokio::runtime::Runtime, MultiRing) {
     let mut builder = tokio::runtime::Builder::new_multi_thread();
     builder.worker_threads(2).enable_time();
-    let multiring = MultiRing::install(&mut builder, config);
-    (builder.build().unwrap(), multiring)
+    support::build(&mut builder, config).unwrap()
 }
 
 /// A fresh directory, and a descriptor for it.

@@ -11,18 +11,17 @@ use std::time::{Duration, Instant};
 
 use tokio_multiring::{BufferPool, Config, MultiRing, Segment};
 
+mod support;
+
 fn setup(pool: &BufferPool) -> (tokio::runtime::Runtime, MultiRing) {
     let mut builder = tokio::runtime::Builder::new_multi_thread();
     builder.worker_threads(1).enable_time();
-    let multiring = MultiRing::install(
-        &mut builder,
-        Config {
-            sq_entries: 2,
-            buffers: Some(pool.clone()),
-            ..Config::default()
-        },
-    );
-    (builder.build().unwrap(), multiring)
+    let config = Config {
+        sq_entries: 2,
+        buffers: Some(pool.clone()),
+        ..Config::default()
+    };
+    support::build(&mut builder, config).unwrap()
 }
 
 fn poll<F: Future>(future: Pin<&mut F>) -> Poll<F::Output> {

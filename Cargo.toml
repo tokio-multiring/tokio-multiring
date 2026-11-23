@@ -16,7 +16,7 @@ socket2 = { version = "0.6", features = ["all"] }
 # The reactor seam (`runtime::reactor`, `Builder::io_reactor`) and worker-local
 # tasks (`run_on_each_worker`, `run_on_any_worker`) are on the `io-reactor-wl`
 # branch of the fork (using stock crates.io `mio`).
-tokio = { git = "https://github.com/tokio-multiring/tokio", branch = "io-reactor-wl", features = ["rt-multi-thread", "sync", "worker-local", "io-reactor"] }
+tokio = { git = "https://github.com/tokio-multiring/tokio", branch = "io-reactor-wl", features = ["rt-multi-thread", "net", "sync", "worker-local", "io-reactor"] }
 
 [dev-dependencies]
 libc = "0.2"

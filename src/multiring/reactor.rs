@@ -1,12 +1,229 @@
 //! Reactor mode: the multiring is the runtime's I/O driver. Workers sleep in
 //! their rings, and the rings watch the runtime's own I/O resources.
 
+use std::cell::UnsafeCell;
+use std::collections::HashMap;
 use std::os::fd::BorrowedFd;
+use std::sync::atomic::AtomicU8;
 
-use tokio::io::Interest;
-use tokio::runtime::reactor::{ParkMode, RegistrationToken, Timers};
+use tokio::io::{Interest, Ready};
+use tokio::runtime::Builder;
+use tokio::runtime::reactor::{ParkMode, Reactor, RegistrationToken, Timers};
 
 use super::*;
+
+/// High bit of a [`RegistrationToken`] marking a watch queued from a thread
+/// without a ring (resolved on the target worker via `remote_watches`).
+const REMOTE_WATCH_BIT: u64 = 1 << 63;
+/// Mask for the 15-bit worker index stored in bits 48..63 of a
+/// [`RegistrationToken`].
+const TOKEN_WORKER_MASK: u64 = (1 << 15) - 1;
+/// Mask for the 18-bit generation stored in bits 30..48 of a direct watch
+/// [`RegistrationToken`].
+const WATCH_GEN_MASK: u64 = (1 << 18) - 1;
+/// Mask for the 48-bit monotonic id of a remote watch [`RegistrationToken`].
+const REMOTE_ID_MASK: u64 = (1 << 48) - 1;
+
+/// How many times in a row a worker that the runtime has look at its ring,
+/// while it still has tasks to run, only submits before it also takes
+/// completions in.
+///
+/// Completions wake tasks, and a busy worker that is handed more of them at
+/// every look never runs out. Tokio then leaves the tasks on its shared
+/// queue waiting, since a worker turns to that queue in earnest only when
+/// its own is empty. Measured with 2048 echo connections on 8 workers and
+/// stealing allowed, taking completions in at every look left one request
+/// in a hundred waiting 55 ms, and at every fourth, 4 ms. The bound is for
+/// a worker that never runs out by itself.
+const LOOKS_PER_REAP: u32 = 4;
+
+// Whether a worker is asleep in its ring.
+
+/// Running, or on its way to sleep.
+const AWAKE: u8 = 0;
+/// Asleep, or about to be. Waking it takes a write to its descriptor.
+const ASLEEP: u8 = 1;
+/// Told to wake up since it last slept. It does not go to sleep on that.
+const NOTIFIED: u8 = 2;
+
+/// Whether a worker is asleep in its ring, and the way to get it out.
+pub(super) struct Sleeper {
+    /// One of `AWAKE`, `ASLEEP` and `NOTIFIED`.
+    state: AtomicU8,
+    /// An eventfd. The worker's ring reads from it, so a write brings the
+    /// worker out of its sleep there.
+    eventfd: OwnedFd,
+}
+
+impl Sleeper {
+    fn new() -> io::Result<Sleeper> {
+        // In blocking mode, for the read on the ring to wait.
+        // SAFETY: returns a new descriptor or -1.
+        let eventfd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC) };
+        if eventfd == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Sleeper {
+            state: AtomicU8::new(AWAKE),
+            // SAFETY: just created, and owned by nothing else.
+            eventfd: unsafe { OwnedFd::from_raw_fd(eventfd) },
+        })
+    }
+
+    /// Brings the worker out of its sleep if it is asleep, and keeps it
+    /// from going to sleep otherwise.
+    pub(super) fn wake(&self) {
+        if self.state.swap(NOTIFIED, Ordering::SeqCst) == ASLEEP {
+            let one = 1u64.to_ne_bytes();
+            // SAFETY: writes eight bytes from a buffer of eight. It can only
+            // fail with a counter that is at its maximum, which wakes the
+            // worker just the same.
+            unsafe { libc::write(self.eventfd.as_raw_fd(), one.as_ptr().cast(), one.len()) };
+        }
+    }
+}
+
+/// A file that the runtime registered, watched by a multishot poll.
+struct Watch {
+    /// The worker's own descriptor for the file.
+    file: OwnedFd,
+    events: u32,
+    readiness: Readiness,
+    /// Set when the registration has ended. The entry stays until the
+    /// kernel has said that the poll is over.
+    ended: bool,
+}
+
+/// The watches of one worker, by the index in their token.
+#[derive(Default)]
+struct Watches {
+    /// Each with the generation of the watch that is or will be there.
+    entries: Vec<(u32, Option<Watch>)>,
+    vacant: Vec<u32>,
+}
+
+/// What a watch found out, to be passed on once no borrow is held.
+enum Report {
+    Ready(Ready),
+    /// The file can no longer be watched.
+    Failed,
+}
+
+/// What a worker has, besides its rings, when it is the runtime that drives
+/// them.
+pub(super) struct Seat {
+    watches: RefCell<Watches>,
+    /// Maps remote watch ids (queued from non-worker threads) to their local
+    /// `cqe_token` in `watches`.
+    remote_watches: RefCell<HashMap<u64, u64>>,
+    reports: RefCell<Vec<(Readiness, Report)>>,
+    /// Set when something is left that a turn soon has to pick up. The
+    /// worker does not go to sleep on that.
+    revisit: Cell<bool>,
+    /// Looks at the ring since completions were last taken in.
+    looks: Cell<u32>,
+    wake_pending: Cell<bool>,
+    /// Stable storage kept alive until the wake read's final CQE.
+    woken: Box<UnsafeCell<[u8; 8]>>,
+}
+
+impl Seat {
+    fn new() -> Seat {
+        Seat {
+            watches: RefCell::new(Watches::default()),
+            remote_watches: RefCell::new(HashMap::new()),
+            reports: RefCell::new(Vec::new()),
+            revisit: Cell::new(false),
+            looks: Cell::new(0),
+            wake_pending: Cell::new(false),
+            woken: Box::new(UnsafeCell::new([0; 8])),
+        }
+    }
+
+    pub(super) fn revisit(&self) {
+        self.revisit.set(true);
+    }
+
+    /// Notes that completions have just been taken in.
+    pub(super) fn reaped(&self) {
+        self.looks.set(0);
+    }
+
+    /// Passes on what the watches found. Runs foreign code, so the caller
+    /// must hold no borrow.
+    pub(super) fn report(&self) {
+        let mut reports = self.reports.take();
+        for (readiness, report) in reports.drain(..) {
+            match report {
+                Report::Ready(ready) => readiness.set_ready(ready),
+                Report::Failed => readiness.shutdown(),
+            }
+        }
+        self.reports.replace(reports);
+    }
+
+    /// Ends every watch as the worker stops, failing whatever waits on the
+    /// files. The entries stay until the kernel has said the polls are over.
+    pub(super) fn shut_down(&mut self) {
+        let readiness: Vec<_> = self
+            .watches
+            .get_mut()
+            .entries
+            .iter_mut()
+            .filter_map(|(_, watch)| watch.as_mut())
+            .map(|watch| {
+                watch.ended = true;
+                watch.readiness.clone()
+            })
+            .collect();
+        for readiness in readiness {
+            readiness.shutdown();
+        }
+    }
+}
+
+impl MultiRing {
+    /// Makes the runtime that `builder` builds one that a multiring drives:
+    /// every worker gets a ring, sleeps in it when it has nothing to run,
+    /// and the runtime's own sockets and other I/O resources are watched by
+    /// those rings too. Returns the handle that operations are started on.
+    ///
+    /// The rings are created when the runtime is built, and an error in
+    /// that is returned by the builder's `build`. Operations can be started
+    /// from then on. The runtime has to be a multi-threaded one, and must
+    /// not use [`block_in_place`](tokio::task::block_in_place): a ring
+    /// belongs to the thread its worker started on.
+    ///
+    /// Runtime shutdown cancels outstanding operations and waits for the
+    /// kernel's final completions before releasing their memory. Operations
+    /// that cannot be cancelled (including zero-copy buffer release) can
+    /// delay worker exit. Tokio's `shutdown_timeout` and `shutdown_background`
+    /// bound the caller's wait; the workers retain resources until safe to
+    /// reclaim them. Operations first polled after their worker stops fail
+    /// with `ECANCELED` and return their buffers normally.
+    ///
+    /// This takes the builder's `io_reactor` slot (flushing before stealing
+    /// runs through [`Reactor::before_steal`], leaving
+    /// [`Builder::on_before_steal`] free for callers). A multiring drives one
+    /// runtime: building a second one from the same builder fails with
+    /// [`io::ErrorKind::AlreadyExists`].
+    pub fn install(builder: &mut Builder, config: Config) -> MultiRing {
+        let inner = Inner::new(config);
+        let reactor = inner.clone();
+        builder.io_reactor(move |workers| {
+            if workers as u64 > TOKEN_WORKER_MASK {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "too many workers for multiring watch tokens",
+                ));
+            }
+            // Tokio builds a runtime on one thread, so nothing races this.
+            reactor.start(workers, || Sleeper::new().map(Wakeup::Sleeper))?;
+            Ok(reactor.clone() as Arc<dyn Reactor>)
+        });
+        MultiRing { inner }
+    }
+}
 
 impl Reactor for Inner {
     /// Has a ring watch the file: the current worker's if this thread has
@@ -70,7 +287,7 @@ impl Reactor for Inner {
             let remote_id = raw & REMOTE_ID_MASK;
             match self.local() {
                 Some(worker) if worker.index == worker_idx => {
-                    let existing = worker.remote_watches.borrow_mut().remove(&remote_id);
+                    let existing = worker.seat().remote_watches.borrow_mut().remove(&remote_id);
                     if let Some(cqe_token) = existing {
                         worker.unwatch(cqe_token);
                     } else {
@@ -149,11 +366,53 @@ impl Reactor for Inner {
 }
 
 impl Worker {
+    /// Makes the calling thread the one that runs the worker with index
+    /// `index`, and the only one to use its rings.
+    fn install(multiring: Arc<Inner>, index: usize, rings: Rings) {
+        if let Err(error) = rings.ring.submitter().register_enable_rings() {
+            panic!("worker {index} could not take over its ring: {error}");
+        }
+        let driver = Driver::Reactor(Seat::new());
+        let worker = Rc::new(Worker::new(multiring, index, rings, driver));
+        worker.listen_for_wake();
+        worker.listen_for_disk();
+        let previous = CURRENT.with(|current| current.borrow_mut().replace(worker));
+        assert!(previous.is_none(), "this thread already runs a worker");
+    }
+
+    fn seat(&self) -> &Seat {
+        match &self.driver {
+            Driver::Reactor(seat) => seat,
+            Driver::Sidecar(_) => unreachable!("the runtime does not drive a sidecar's rings"),
+        }
+    }
+
+    fn sleeper(&self) -> &Sleeper {
+        match &self.shared().wakeup {
+            Wakeup::Sleeper(sleeper) => sleeper,
+            Wakeup::Driver(_) => unreachable!("the runtime does not drive a sidecar's rings"),
+        }
+    }
+
+    /// Whether the read on the worker's eventfd is still with the kernel.
+    pub(super) fn awaits_wake(&self) -> bool {
+        matches!(&self.driver, Driver::Reactor(seat) if seat.wake_pending.get())
+    }
+
+    /// Handles the completion of the read on the worker's eventfd.
+    pub(super) fn woken(&self) {
+        self.seat().wake_pending.set(false);
+        if !self.stopping.get() {
+            self.listen_for_wake();
+        }
+    }
+
     /// Queues the read that a write to the worker's eventfd completes.
-    pub(super) fn listen_for_wake(&self) {
-        self.wake_pending.set(true);
-        let wake = types::Fd(self.shared().wake.as_raw_fd());
-        let entry = opcode::Read::new(wake, self.woken.get().cast(), 8)
+    fn listen_for_wake(&self) {
+        let seat = self.seat();
+        seat.wake_pending.set(true);
+        let wake = types::Fd(self.sleeper().eventfd.as_raw_fd());
+        let entry = opcode::Read::new(wake, seat.woken.get().cast(), 8)
             .build()
             .user_data(WAKE);
         if let Err(error) = self.push(&entry) {
@@ -162,11 +421,36 @@ impl Worker {
         }
     }
 
+    /// Starts a watch that a thread without a ring asked for under the name
+    /// `remote_id`.
+    pub(super) fn watch_remote(
+        &self,
+        remote_id: u64,
+        file: OwnedFd,
+        events: u32,
+        readiness: Readiness,
+    ) {
+        let token = self.watch(file, events, readiness);
+        self.seat()
+            .remote_watches
+            .borrow_mut()
+            .insert(remote_id, token);
+    }
+
+    /// Ends the watch that a thread without a ring asked for under the name
+    /// `remote_id`, if it is still there.
+    pub(super) fn unwatch_remote(&self, remote_id: u64) {
+        let existing = self.seat().remote_watches.borrow_mut().remove(&remote_id);
+        if let Some(token) = existing {
+            self.unwatch(token);
+        }
+    }
+
     /// Has the ring watch `file` for `events`, reporting to `readiness`.
     /// Returns the token of the watch.
-    pub(super) fn watch(&self, file: OwnedFd, events: u32, readiness: Readiness) -> u64 {
+    fn watch(&self, file: OwnedFd, events: u32, readiness: Readiness) -> u64 {
         let token = {
-            let mut watches = self.watches.borrow_mut();
+            let mut watches = self.seat().watches.borrow_mut();
             let index = watches.vacant.pop().unwrap_or_else(|| {
                 let index = u32::try_from(watches.entries.len())
                     .ok()
@@ -192,7 +476,7 @@ impl Worker {
     /// over, and whoever waits on the file is told.
     fn poll(&self, token: u64) {
         let entry = {
-            let watches = self.watches.borrow();
+            let watches = self.seat().watches.borrow();
             let (_, watch) = &watches.entries[key_of(token)];
             let watch = watch.as_ref().expect("a watch that is in place");
             opcode::PollAdd::new(types::Fd(watch.file.as_raw_fd()), watch.events)
@@ -202,17 +486,18 @@ impl Worker {
         };
         if self.push(&entry).is_err() {
             let watch = self.unlist(token);
-            self.reports
+            let seat = self.seat();
+            seat.reports
                 .borrow_mut()
                 .push((watch.readiness, Report::Failed));
-            self.revisit.set(true);
+            seat.revisit();
         }
     }
 
     /// Ends the watch `token`, if it is still there.
     pub(super) fn unwatch(&self, token: u64) {
         let watching = {
-            let mut watches = self.watches.borrow_mut();
+            let mut watches = self.seat().watches.borrow_mut();
             match watches.entries.get_mut(key_of(token)) {
                 Some((generation, Some(watch))) if *generation == generation_of(token) => {
                     watch.ended = true;
@@ -231,7 +516,7 @@ impl Worker {
 
     /// Takes the watch `token` out of the table, making room for another.
     fn unlist(&self, token: u64) -> Watch {
-        let mut watches = self.watches.borrow_mut();
+        let mut watches = self.seat().watches.borrow_mut();
         let (generation, entry) = &mut watches.entries[key_of(token)];
         *generation = generation.wrapping_add(1) & (WATCH_GEN_MASK as u32);
         let watch = entry.take().expect("a watch that is in place");
@@ -242,7 +527,7 @@ impl Worker {
     /// Handles a completion of the poll of the watch `token`.
     pub(super) fn watched(&self, token: u64, result: i32, flags: u32) {
         let (report, ended) = {
-            let watches = self.watches.borrow();
+            let watches = self.seat().watches.borrow();
             let (generation, watch) = &watches.entries[key_of(token)];
             debug_assert_eq!(*generation, generation_of(token));
             let watch = watch.as_ref().expect("a watch that is in place");
@@ -254,7 +539,7 @@ impl Worker {
             let report = report.map(|report| (watch.readiness.clone(), report));
             (report, watch.ended || result < 0)
         };
-        self.reports.borrow_mut().extend(report);
+        self.seat().reports.borrow_mut().extend(report);
         if cqueue::more(flags) {
             return;
         }
@@ -269,12 +554,12 @@ impl Worker {
     /// Has a worker that still has tasks to run pass on what they queued,
     /// and every so often take completions in. See [`LOOKS_PER_REAP`].
     fn look(&self) {
-        let looks = self.looks.get() + 1;
+        let looks = self.seat().looks.get() + 1;
         if looks >= LOOKS_PER_REAP {
             self.turn();
             return;
         }
-        self.looks.set(looks);
+        self.seat().looks.set(looks);
         self.take_remote();
         self.enter();
         self.kick_disk();
@@ -290,15 +575,12 @@ impl Worker {
         };
         // Tasks that this woke have to run before the worker may sleep.
         let delivered = self.turn();
-        if delivered || self.revisit.take() {
+        if delivered || self.seat().revisit.take() {
             return;
         }
 
-        let shared = self.shared();
-        let asleep =
-            shared
-                .sleep
-                .compare_exchange(AWAKE, ASLEEP, Ordering::SeqCst, Ordering::SeqCst);
+        let sleep = &self.sleeper().state;
+        let asleep = sleep.compare_exchange(AWAKE, ASLEEP, Ordering::SeqCst, Ordering::SeqCst);
         if asleep.is_ok() {
             // One sleeping worker wakes for the timers, the first to get
             // there. Publish `timekeeper` with `SeqCst` *before* calling
@@ -324,11 +606,11 @@ impl Worker {
             if keeper {
                 multiring.timekeeper.store(0, Ordering::SeqCst);
             }
-            shared.sleep.store(AWAKE, Ordering::SeqCst);
+            sleep.store(AWAKE, Ordering::SeqCst);
             self.turn();
         } else {
             // Told to wake up before it slept.
-            shared.sleep.store(AWAKE, Ordering::SeqCst);
+            sleep.store(AWAKE, Ordering::SeqCst);
         }
     }
 }

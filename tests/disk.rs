@@ -12,6 +12,8 @@ use std::time::Duration;
 
 use tokio_multiring::{BufferPool, Config, DiskConfig, Domain, Hyperthreads, MultiRing, Plan};
 
+mod support;
+
 const WORKERS: usize = 4;
 const BUF_SIZE: usize = 64 * 1024;
 
@@ -33,12 +35,11 @@ fn plan(domain_sizes: &[usize]) -> Plan {
     Plan::new(domains).unwrap()
 }
 
-/// A runtime that `plan` builds and a multiring with these settings drives.
+/// A runtime that `plan` builds, and a multiring with these settings on it.
 fn build(plan: &Plan, config: Config) -> std::io::Result<(tokio::runtime::Runtime, MultiRing)> {
     let mut builder = tokio::runtime::Builder::new_multi_thread();
     builder.enable_time();
-    let multiring = MultiRing::install(&mut builder, config);
-    Ok((plan.build(&mut builder)?, multiring))
+    support::build_with(&mut builder, config, |builder| plan.build(builder))
 }
 
 /// Settings for a multiring with `pool` registered and with disk rings for a

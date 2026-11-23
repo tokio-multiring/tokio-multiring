@@ -10,12 +10,13 @@ use std::time::Duration;
 
 use tokio_multiring::{Config, MultiRing};
 
-/// A runtime of four workers that a multiring drives, and the multiring.
+mod support;
+
+/// A runtime of four workers and a multiring on it.
 fn runtime(config: Config) -> (tokio::runtime::Runtime, MultiRing) {
     let mut builder = tokio::runtime::Builder::new_multi_thread();
     builder.worker_threads(4).enable_time();
-    let multiring = MultiRing::install(&mut builder, config);
-    (builder.build().unwrap(), multiring)
+    support::build(&mut builder, config).unwrap()
 }
 
 /// An application callback must not replace the reactor's own flush hook.
@@ -125,8 +126,7 @@ fn busy_worker_still_flushes() {
         sq_entries: SQ_ENTRIES as u32,
         ..Config::default()
     };
-    let multiring = MultiRing::install(&mut builder, config);
-    let runtime = builder.build().unwrap();
+    let (runtime, multiring) = support::build(&mut builder, config).unwrap();
     runtime.block_on(async {
         tokio::spawn(async move {
             let spinner = tokio::spawn(Spin);

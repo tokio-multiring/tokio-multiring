@@ -7,14 +7,15 @@ use std::time::Duration;
 
 use tokio_multiring::{BufferPool, Config, MultiRing};
 
+mod support;
+
 const BUF_SIZE: usize = 64 * 1024;
 
-/// A runtime of four workers that a multiring drives, and the multiring.
+/// A runtime of four workers and a multiring on it.
 fn runtime(config: Config) -> (tokio::runtime::Runtime, MultiRing) {
     let mut builder = tokio::runtime::Builder::new_multi_thread();
     builder.worker_threads(4).enable_time();
-    let multiring = MultiRing::install(&mut builder, config);
-    (builder.build().unwrap(), multiring)
+    support::build(&mut builder, config).unwrap()
 }
 
 #[test]

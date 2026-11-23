@@ -1,18 +1,16 @@
-use std::cell::{Cell, RefCell, UnsafeCell};
-use std::collections::HashMap;
+use std::cell::{Cell, RefCell};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::ptr::NonNull;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::task::Waker;
 use std::time::Duration;
 
 use io_uring::{IoUring, cqueue, opcode, squeue, types};
-use tokio::io::Ready;
-use tokio::runtime::Builder;
-use tokio::runtime::reactor::{Reactor, Readiness};
+use tokio::runtime::reactor::Readiness;
+use tokio::sync::Notify;
 
 use crate::buffers::BufferPool;
 use crate::landing::{Arbiter, CellRef, Claim, TaskRef};
@@ -20,6 +18,7 @@ use crate::op::{Completion, Operation};
 use crate::plan::Plan;
 
 mod reactor;
+mod sidecar;
 
 // What a submission is for is in bits 30 and 31 of its `user_data`. The bits
 // below index the worker's table for that kind, and the upper half is the
@@ -40,46 +39,12 @@ const DISK: u64 = WAKE | 1;
 /// Submissions whose completion nobody waits for.
 const DETACHED: u64 = u64::MAX;
 
-/// High bit of a [`RegistrationToken`] marking a watch queued from a thread
-/// without a ring (resolved on the target worker via `remote_watches`).
-const REMOTE_WATCH_BIT: u64 = 1 << 63;
-/// Mask for the 15-bit worker index stored in bits 48..63 of a
-/// [`RegistrationToken`].
-const TOKEN_WORKER_MASK: u64 = (1 << 15) - 1;
-/// Mask for the 18-bit generation stored in bits 30..48 of a direct watch
-/// [`RegistrationToken`].
-const WATCH_GEN_MASK: u64 = (1 << 18) - 1;
-/// Mask for the 48-bit monotonic id of a remote watch [`RegistrationToken`].
-const REMOTE_ID_MASK: u64 = (1 << 48) - 1;
-
 /// Arbiters are allocated this many at a time.
 const CHUNK: usize = 64;
 
 /// How many leases a worker moves between its own free list and its pool at
 /// a time.
 const BATCH: usize = 32;
-
-/// How many times in a row a worker that the runtime has look at its ring,
-/// while it still has tasks to run, only submits before it also takes
-/// completions in.
-///
-/// Completions wake tasks, and a busy worker that is handed more of them at
-/// every look never runs out. Tokio then leaves the tasks on its shared
-/// queue waiting, since a worker turns to that queue in earnest only when
-/// its own is empty. Measured with 2048 echo connections on 8 workers and
-/// stealing allowed, taking completions in at every look left one request
-/// in a hundred waiting 55 ms, and at every fourth, 4 ms. The bound is for
-/// a worker that never runs out by itself.
-const LOOKS_PER_REAP: u32 = 4;
-
-// Whether a worker is asleep in its ring.
-
-/// Running, or on its way to sleep.
-const AWAKE: u8 = 0;
-/// Asleep, or about to be. Waking it takes a write to its descriptor.
-const ASLEEP: u8 = 1;
-/// Told to wake up since it last slept. It does not go to sleep on that.
-const NOTIFIED: u8 = 2;
 
 thread_local! {
     static CURRENT: RefCell<Option<Rc<Worker>>> = const { RefCell::new(None) };
@@ -117,7 +82,7 @@ enum Remote {
 #[derive(Default)]
 struct Pool {
     chunks: Vec<NonNull<[Arbiter]>>,
-    /// Leases not held by the reactor's own free list.
+    /// Leases not held by the worker's own free list.
     free: Vec<Lease>,
     queue: Vec<Remote>,
     /// Set when the worker has stopped. Nothing is accepted after that.
@@ -172,14 +137,18 @@ impl Drop for Pool {
 struct Shared {
     pool: Mutex<Pool>,
     in_flight: AtomicUsize,
-    /// One of `AWAKE`, `ASLEEP` and `NOTIFIED`.
-    sleep: AtomicU8,
-    /// An eventfd. The worker's ring reads from it, so a write brings the
-    /// worker out of its sleep there.
-    wake: OwnedFd,
-    /// The worker's rings, from when the runtime is built until the worker
-    /// starts and takes them.
+    wakeup: Wakeup,
+    /// The worker's rings, from when they are created until the worker's
+    /// thread takes them.
     rings: Mutex<Option<Rings>>,
+}
+
+/// How another thread gets a worker to look at its ring.
+enum Wakeup {
+    /// Reactor mode: the worker may be asleep in its ring.
+    Sleeper(reactor::Sleeper),
+    /// Sidecar mode: the worker's driver task is woken.
+    Driver(Notify),
 }
 
 impl Shared {
@@ -193,7 +162,7 @@ struct Rings {
     disk: Option<IoUring>,
 }
 
-/// What a multiring has once its runtime is built.
+/// What a multiring has once its rings are created.
 struct Started {
     workers: Box<[Shared]>,
     /// Keeps the kernel submission threads of the disk rings alive.
@@ -207,10 +176,12 @@ struct Inner {
     disk: Option<DiskConfig>,
     started: OnceLock<Started>,
     next_remote: AtomicUsize,
+    /// Numbers the watches that threads without a ring ask for. Reactor
+    /// mode only.
     next_remote_watch: AtomicU64,
     /// One more than the index of the sleeping worker that wakes for the
     /// runtime's timers. Zero when no worker does, which is never the case
-    /// while all of them sleep.
+    /// while all of them sleep. Reactor mode only.
     timekeeper: AtomicUsize,
 }
 
@@ -319,56 +290,17 @@ impl Disk {
     }
 }
 
-/// Handle to the reactor of one runtime. Cheap to clone.
+/// Handle to the rings of one runtime. Cheap to clone.
+///
+/// Made by [`MultiRing::install`], which has the rings drive the runtime in
+/// place of tokio's own I/O driver, or by [`MultiRing::sidecar`], which runs
+/// them beside it. The operations are the same either way.
 #[derive(Clone)]
 pub struct MultiRing {
     inner: Arc<Inner>,
 }
 
 impl MultiRing {
-    /// Makes the runtime that `builder` builds one that a multiring drives:
-    /// every worker gets a ring, sleeps in it when it has nothing to run,
-    /// and the runtime's own sockets and other I/O resources are watched by
-    /// those rings too. Returns the handle that operations are started on.
-    ///
-    /// The rings are created when the runtime is built, and an error in
-    /// that is returned by the builder's `build`. Operations can be started
-    /// from then on. The runtime has to be a multi-threaded one, and must
-    /// not use [`block_in_place`](tokio::task::block_in_place): a ring
-    /// belongs to the thread its worker started on.
-    ///
-    /// Runtime shutdown cancels outstanding operations and waits for the
-    /// kernel's final completions before releasing their memory. Operations
-    /// that cannot be cancelled (including zero-copy buffer release) can
-    /// delay worker exit. Tokio's `shutdown_timeout` and `shutdown_background`
-    /// bound the caller's wait; the workers retain resources until safe to
-    /// reclaim them. Operations first polled after their worker stops fail
-    /// with `ECANCELED` and return their buffers normally.
-    ///
-    /// This takes the builder's `io_reactor` slot (flushing before stealing
-    /// runs through [`Reactor::before_steal`], leaving
-    /// [`Builder::on_before_steal`] free for callers). A multiring drives one
-    /// runtime: building a second one from the same builder fails with
-    /// [`io::ErrorKind::AlreadyExists`].
-    pub fn install(builder: &mut Builder, config: Config) -> MultiRing {
-        let inner = Arc::new_cyclic(|me| Inner {
-            me: me.clone(),
-            sq_entries: config.sq_entries,
-            buffers: config.buffers,
-            disk: config.disk,
-            started: OnceLock::new(),
-            next_remote: AtomicUsize::new(0),
-            next_remote_watch: AtomicU64::new(1),
-            timekeeper: AtomicUsize::new(0),
-        });
-        let reactor = inner.clone();
-        builder.io_reactor(move |workers| {
-            reactor.start(workers)?;
-            Ok(reactor.clone() as Arc<dyn Reactor>)
-        });
-        MultiRing { inner }
-    }
-
     /// The pool registered on the rings, if [`Config::buffers`] named one.
     pub fn buffers(&self) -> Option<&BufferPool> {
         self.inner.buffers.as_ref()
@@ -401,6 +333,9 @@ impl MultiRing {
                 // SAFETY: `self` keeps the pool alive.
                 let generation = unsafe { lease.cell.get() }.arm();
                 let token = worker.start(lease, generation, task, operation);
+                if let Driver::Sidecar(seat) = &worker.driver {
+                    seat.notify(worker.shared());
+                }
                 Ok(Ticket {
                     worker: worker.index,
                     token,
@@ -446,7 +381,12 @@ impl MultiRing {
     /// Asks the kernel to cut short an operation whose future is gone.
     pub(crate) fn cancel(&self, ticket: Ticket) {
         match self.inner.local() {
-            Some(worker) if worker.index == ticket.worker => worker.cancel(ticket.token),
+            Some(worker) if worker.index == ticket.worker => {
+                worker.cancel(ticket.token);
+                if let Driver::Sidecar(seat) = &worker.driver {
+                    seat.notify(worker.shared());
+                }
+            }
             _ => {
                 let shared = &self.inner.workers()[ticket.worker];
                 let mut pool = shared.pool();
@@ -461,24 +401,35 @@ impl MultiRing {
 }
 
 impl Inner {
-    /// The workers of the runtime this multiring drives.
+    fn new(config: Config) -> Arc<Inner> {
+        Arc::new_cyclic(|me| Inner {
+            me: me.clone(),
+            sq_entries: config.sq_entries,
+            buffers: config.buffers,
+            disk: config.disk,
+            started: OnceLock::new(),
+            next_remote: AtomicUsize::new(0),
+            next_remote_watch: AtomicU64::new(1),
+            timekeeper: AtomicUsize::new(0),
+        })
+    }
+
+    /// The workers of the runtime this multiring has rings on.
     ///
     /// # Panics
     ///
-    /// Panics if the runtime has not been built.
+    /// Panics if the rings have not been created.
     fn workers(&self) -> &[Shared] {
         let started = self.started.get();
         &started
-            .expect("the multiring's runtime is not built")
+            .expect("the multiring's rings are not created")
             .workers
     }
 
-    /// Creates the rings of a runtime with this many workers.
-    fn start(&self, workers: usize) -> io::Result<()> {
+    /// Creates the rings of a runtime with this many workers, each to be
+    /// woken the way `wakeup` makes for it.
+    fn start(&self, workers: usize, wakeup: fn() -> io::Result<Wakeup>) -> io::Result<()> {
         let invalid = |message| io::Error::new(io::ErrorKind::InvalidInput, message);
-        if workers as u64 > TOKEN_WORKER_MASK {
-            return Err(invalid("too many workers for multiring watch tokens"));
-        }
         if self.started.get().is_some() {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
@@ -501,10 +452,12 @@ impl Inner {
         let shared = (0..workers)
             .map(|worker| {
                 // COOP_TASKRUN, not DEFER_TASKRUN: `turn` relies on any
-                // enter bringing in the completions that are due.
-                // TASKRUN_FLAG lets it see without a syscall whether there
-                // are any. The ring is made disabled so that the worker's
-                // thread, which enables it, becomes its one issuer.
+                // enter bringing in the completions that are due, and a
+                // sidecar on the ring's descriptor becoming readable for
+                // them, which deferred completions do not make it.
+                // TASKRUN_FLAG lets `turn` see without a syscall whether
+                // there are any. The ring is made disabled so that the
+                // worker's thread, which enables it, becomes its one issuer.
                 let ring = IoUring::builder()
                     .setup_single_issuer()
                     .setup_coop_taskrun()
@@ -519,18 +472,10 @@ impl Inner {
                     }
                 }
 
-                // In blocking mode, for the read on the ring to wait.
-                // SAFETY: returns a new descriptor or -1.
-                let wake = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC) };
-                if wake == -1 {
-                    return Err(io::Error::last_os_error());
-                }
                 Ok(Shared {
                     pool: Mutex::default(),
                     in_flight: AtomicUsize::new(0),
-                    sleep: AtomicU8::new(AWAKE),
-                    // SAFETY: just created, and owned by nothing else.
-                    wake: unsafe { OwnedFd::from_raw_fd(wake) },
+                    wakeup: wakeup()?,
                     rings: Mutex::new(Some(Rings { ring, disk })),
                 })
             })
@@ -540,7 +485,6 @@ impl Inner {
             workers: shared,
             _disk: disk,
         };
-        // Tokio builds a runtime on one thread, so nothing races this.
         self.started.set(started).map_err(|_| {
             io::Error::new(
                 io::ErrorKind::AlreadyExists,
@@ -566,16 +510,11 @@ impl Inner {
         self.next_remote.fetch_add(1, Ordering::Relaxed) % self.workers().len()
     }
 
-    /// Brings `worker` out of its sleep if it is asleep, and keeps it from
-    /// going to sleep otherwise.
+    /// Has `worker` take in what other threads have handed it.
     fn wake(&self, worker: usize) {
-        let shared = &self.workers()[worker];
-        if shared.sleep.swap(NOTIFIED, Ordering::SeqCst) == ASLEEP {
-            let one = 1u64.to_ne_bytes();
-            // SAFETY: writes eight bytes from a buffer of eight. It can only
-            // fail with a counter that is at its maximum, which wakes the
-            // worker just the same.
-            unsafe { libc::write(shared.wake.as_raw_fd(), one.as_ptr().cast(), one.len()) };
+        match &self.workers()[worker].wakeup {
+            Wakeup::Sleeper(sleeper) => sleeper.wake(),
+            Wakeup::Driver(driver) => driver.notify_one(),
         }
     }
 }
@@ -585,31 +524,6 @@ impl std::fmt::Debug for Inner {
         f.debug_struct("MultiRing")
             .field("workers", &self.started.get().map(|s| s.workers.len()))
             .finish_non_exhaustive()
-    }
-}
-
-/// Flushes the current worker's ring: submits what its tasks have queued and
-/// delivers the completions that are ready. [`MultiRing::install`] has the
-/// runtime call it whenever a worker has run out of local work through
-/// [`Reactor::before_steal`], independently of the application's
-/// [`Builder::on_before_steal`] callback.
-///
-/// The hook runs when a worker has emptied its local queue, so everything
-/// the worker's tasks queued since the last flush goes to the kernel in one
-/// `io_uring_enter`, without a trip through the scheduler.
-///
-/// A worker that never runs out of local work never reaches the hook. The
-/// runtime has every worker look at its ring every so many tasks, which
-/// submits what is queued and, every few looks, takes completions in.
-///
-/// Without the hook the multiring still works: a worker then flushes when it
-/// is about to go to sleep, and at those regular looks.
-///
-/// Does nothing on a thread that has no ring.
-pub fn before_steal() {
-    let worker = CURRENT.with(|current| current.borrow().clone());
-    if let Some(worker) = worker {
-        worker.turn();
     }
 }
 
@@ -630,32 +544,6 @@ struct InFlight {
     let_go: Option<i32>,
 }
 
-/// A file that the runtime registered, watched by a multishot poll.
-struct Watch {
-    /// The worker's own descriptor for the file.
-    file: OwnedFd,
-    events: u32,
-    readiness: Readiness,
-    /// Set when the registration has ended. The entry stays until the
-    /// kernel has said that the poll is over.
-    ended: bool,
-}
-
-/// The watches of one worker, by the index in their token.
-#[derive(Default)]
-struct Watches {
-    /// Each with the generation of the watch that is or will be there.
-    entries: Vec<(u32, Option<Watch>)>,
-    vacant: Vec<u32>,
-}
-
-/// What a watch found out, to be passed on once no borrow is held.
-enum Report {
-    Ready(Ready),
-    /// The file can no longer be watched.
-    Failed,
-}
-
 /// One worker's rings and what is in flight on them. Only ever touched from
 /// that worker's thread.
 struct Worker {
@@ -666,10 +554,6 @@ struct Worker {
     slots: RefCell<Vec<Option<InFlight>>>,
     /// Leases for slots that are empty.
     free: RefCell<Vec<Lease>>,
-    watches: RefCell<Watches>,
-    /// Maps remote watch ids (queued from non-worker threads) to their local
-    /// `cqe_token` in `watches`.
-    remote_watches: RefCell<HashMap<u64, u64>>,
     /// Completions whose future was busy with its waker when they came in:
     /// token, result and flags.
     deferred: RefCell<Vec<(u64, i32, u32)>>,
@@ -678,53 +562,50 @@ struct Worker {
     completions: RefCell<Vec<(u64, i32, u32)>>,
     wakers: RefCell<Vec<Waker>>,
     released: RefCell<Vec<Operation>>,
-    reports: RefCell<Vec<(Readiness, Report)>>,
-    /// Set when something is left that a turn soon has to pick up. The
-    /// worker does not go to sleep on that.
-    revisit: Cell<bool>,
-    /// Looks at the ring since completions were last taken in.
-    looks: Cell<u32>,
-    /// Stops rearming watches while shutdown drains their final CQEs.
+    /// Stops rearming multishot polls while shutdown drains their final
+    /// CQEs.
     stopping: Cell<bool>,
-    wake_pending: Cell<bool>,
-    /// Stable storage kept alive until the wake read's final CQE.
-    woken: Box<UnsafeCell<[u8; 8]>>,
+    driver: Driver,
     multiring: Arc<Inner>,
     index: usize,
 }
 
+/// What drives a worker's rings, with the state only that way needs.
+enum Driver {
+    /// The runtime itself, through its reactor seam.
+    Reactor(reactor::Seat),
+    /// A task on the worker, beside tokio's own I/O driver.
+    Sidecar(sidecar::Seat),
+}
+
 impl Worker {
-    /// Makes the calling thread the one that runs the worker with index
-    /// `index`, and the only one to use its rings.
-    fn install(multiring: Arc<Inner>, index: usize, rings: Rings) {
-        if let Err(error) = rings.ring.submitter().register_enable_rings() {
-            panic!("worker {index} could not take over its ring: {error}");
-        }
-        let worker = Rc::new(Worker {
+    /// The worker with index `index`, which the calling thread is to run.
+    /// The thread must be the one that enabled the rings.
+    fn new(multiring: Arc<Inner>, index: usize, rings: Rings, driver: Driver) -> Worker {
+        Worker {
             ring: RefCell::new(rings.ring),
             disk: rings.disk.map(RefCell::new),
             slots: RefCell::new(Vec::new()),
             free: RefCell::new(Vec::new()),
-            watches: RefCell::new(Watches::default()),
-            remote_watches: RefCell::new(HashMap::new()),
             deferred: RefCell::new(Vec::new()),
             remote: RefCell::new(Vec::new()),
             completions: RefCell::new(Vec::new()),
             wakers: RefCell::new(Vec::new()),
             released: RefCell::new(Vec::new()),
-            reports: RefCell::new(Vec::new()),
-            revisit: Cell::new(false),
-            looks: Cell::new(0),
             stopping: Cell::new(false),
-            wake_pending: Cell::new(false),
-            woken: Box::new(UnsafeCell::new([0; 8])),
+            driver,
             multiring,
             index,
-        });
-        worker.listen_for_wake();
-        worker.listen_for_disk();
-        let previous = CURRENT.with(|current| current.borrow_mut().replace(worker));
-        assert!(previous.is_none(), "this thread already runs a worker");
+        }
+    }
+
+    /// Has a turn come back soon for something this one had to leave. A
+    /// worker does not go to sleep on that.
+    fn revisit(&self) {
+        match &self.driver {
+            Driver::Reactor(seat) => seat.revisit(),
+            Driver::Sidecar(seat) => seat.notify(self.shared()),
+        }
     }
 
     fn shared(&self) -> &Shared {
@@ -732,7 +613,7 @@ impl Worker {
     }
 
     /// Queues the poll that says when the disk ring has completions, which
-    /// is what gets a worker asleep in its ring to reap them.
+    /// is what gets a worker that waits on its ring to reap them.
     fn listen_for_disk(&self) {
         let Some(disk) = &self.disk else {
             return;
@@ -807,7 +688,7 @@ impl Worker {
             let mut released = self.released.take();
             if !self.resolve(token, result, 0, &mut wakers, &mut released) {
                 self.deferred.borrow_mut().push((token, result, 0));
-                self.revisit.set(true);
+                self.revisit();
             }
             self.wakers.replace(wakers);
             self.released.replace(released);
@@ -933,14 +814,9 @@ impl Worker {
         released.drain(..).for_each(Operation::release);
         self.released.replace(released);
 
-        let mut reports = self.reports.take();
-        for (readiness, report) in reports.drain(..) {
-            match report {
-                Report::Ready(ready) => readiness.set_ready(ready),
-                Report::Failed => readiness.shutdown(),
-            }
+        if let Driver::Reactor(seat) = &self.driver {
+            seat.report();
         }
-        self.reports.replace(reports);
 
         let mut wakers = self.wakers.take();
         for waker in wakers.drain(..) {
@@ -1008,7 +884,7 @@ impl Worker {
                         io::ErrorKind::ResourceBusy | io::ErrorKind::WouldBlock
                     ) =>
                 {
-                    self.revisit.set(true);
+                    self.revisit();
                     return;
                 }
                 // As in `enter`, there is no safe way to carry on.
@@ -1046,17 +922,9 @@ impl Worker {
                     file,
                     events,
                     readiness,
-                } => {
-                    let token = self.watch(file, events, readiness);
-                    self.remote_watches.borrow_mut().insert(remote_id, token);
-                }
+                } => self.watch_remote(remote_id, file, events, readiness),
                 Remote::Unwatch(token) => self.unwatch(token),
-                Remote::UnwatchById(remote_id) => {
-                    let existing = self.remote_watches.borrow_mut().remove(&remote_id);
-                    if let Some(token) = existing {
-                        self.unwatch(token);
-                    }
-                }
+                Remote::UnwatchById(remote_id) => self.unwatch_remote(remote_id),
             }
         }
         self.remote.replace(remote);
@@ -1140,7 +1008,7 @@ impl Worker {
                         io::ErrorKind::ResourceBusy | io::ErrorKind::WouldBlock
                     ) =>
                 {
-                    self.revisit.set(true);
+                    self.revisit();
                     return;
                 }
                 // Anything else means the ring itself is unusable. In-flight
@@ -1154,7 +1022,9 @@ impl Worker {
     /// Takes the completions off the rings and acts on them. Returns whether
     /// any of them was for a future or for a file the runtime watches.
     fn reap(&self) -> bool {
-        self.looks.set(0);
+        if let Driver::Reactor(seat) = &self.driver {
+            seat.reaped();
+        }
         let mut wakers = self.wakers.take();
         let mut released = self.released.take();
         let mut deferred = self.deferred.take();
@@ -1176,12 +1046,7 @@ impl Worker {
         for (token, result, flags) in completions.drain(..) {
             match token {
                 DETACHED => {}
-                WAKE => {
-                    self.wake_pending.set(false);
-                    if !self.stopping.get() {
-                        self.listen_for_wake();
-                    }
-                }
+                WAKE => self.woken(),
                 DISK if self.stopping.get() || cqueue::more(flags) => {}
                 DISK => self.listen_for_disk(),
                 _ if token & KIND == WATCH => {
@@ -1199,7 +1064,7 @@ impl Worker {
         }
         // A future only keeps its waker locked for a moment: come back soon.
         if !deferred.is_empty() {
-            self.revisit.set(true);
+            self.revisit();
         }
         self.deferred.replace(deferred);
         self.completions.replace(completions);
@@ -1229,8 +1094,9 @@ impl Drop for Worker {
             pool.closed = true;
             std::mem::take(&mut pool.queue)
         };
-        // CURRENT has already been cleared. Foreign wakers therefore cannot
-        // reenter this worker; new submissions see the closed queue.
+        // The thread no longer has this worker as its current one. Foreign
+        // wakers therefore cannot reenter it; new submissions see the closed
+        // queue.
         for remote in unsent {
             match remote {
                 Remote::Submit {
@@ -1268,19 +1134,8 @@ impl Drop for Worker {
                 _ => {}
             }
         }
-        let readiness: Vec<_> = self
-            .watches
-            .get_mut()
-            .entries
-            .iter_mut()
-            .filter_map(|(_, watch)| watch.as_mut())
-            .map(|watch| {
-                watch.ended = true;
-                watch.readiness.clone()
-            })
-            .collect();
-        for readiness in readiness {
-            readiness.shutdown();
+        if let Driver::Reactor(seat) = &mut self.driver {
+            seat.shut_down();
         }
 
         // Closing an io_uring fd is asynchronous. Keep every operation and
@@ -1288,7 +1143,7 @@ impl Drop for Worker {
         // cancellation is retried after flushing/reaping, covering partial
         // submissions and CQ overflow. Disk I/O and zero-copy notifications
         // may not be cancellable: those must complete naturally.
-        while self.wake_pending.get() || self.shared().in_flight.load(Ordering::Relaxed) != 0 {
+        while self.awaits_wake() || self.shared().in_flight.load(Ordering::Relaxed) != 0 {
             self.enter();
             self.kick_disk();
             let cancelled = self.ring.borrow().submitter().register_sync_cancel(
@@ -1309,7 +1164,7 @@ impl Drop for Worker {
                 }
             }
             self.reap();
-            if self.wake_pending.get() || self.shared().in_flight.load(Ordering::Relaxed) != 0 {
+            if self.awaits_wake() || self.shared().in_flight.load(Ordering::Relaxed) != 0 {
                 self.wait(Some(Duration::from_millis(1)));
             }
         }

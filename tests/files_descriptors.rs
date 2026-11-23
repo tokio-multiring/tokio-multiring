@@ -4,7 +4,9 @@ use std::ffi::CString;
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
 
-use tokio_multiring::{Config, MultiRing};
+use tokio_multiring::Config;
+
+mod support;
 
 /// The open completes, and its future is dropped without ever being polled
 /// again. The descriptor must be closed, not leaked.
@@ -23,8 +25,7 @@ fn dropped_open_closes_the_file() {
 
     let mut builder = tokio::runtime::Builder::new_multi_thread();
     builder.worker_threads(2).enable_time();
-    let multiring = MultiRing::install(&mut builder, Config::default());
-    let runtime = builder.build().unwrap();
+    let (runtime, multiring) = support::build(&mut builder, Config::default()).unwrap();
     runtime.block_on(async {
         // On a worker, so that the open is with the kernel as soon as it has
         // been polled.
