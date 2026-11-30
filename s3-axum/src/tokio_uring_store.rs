@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::body::Body;
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use http_body_util::BodyExt;
 use multiring_axum::DirectBody;
 use sha2::{Digest, Sha256};
@@ -25,7 +25,7 @@ use tokio::fs::{self, File, OpenOptions};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::Mutex;
 
-use crate::download::{BufferCache, ReadAhead};
+use crate::download::{BufferCache, ReadAhead, Recycled};
 use crate::error::{ApiError, StoreError};
 use crate::join::join_all;
 use crate::name::{Bucket, Object, PART_PREFIX, UPLOAD_PREFIX, decode_key};
@@ -38,6 +38,7 @@ const COMMIT_LOCKS: usize = 256;
 /// Same 16 KiB upfront inline read as `MultiRingStore` so small GETs get an
 /// apples-to-apples single-read path on mainline Tokio's `io-uring` too.
 const INLINE_READ: usize = 16 * 1024;
+const POOL_LIMIT: usize = 256;
 
 pub struct TokioUringStore {
     roots: Vec<PathBuf>,
@@ -46,6 +47,8 @@ pub struct TokioUringStore {
     run: u64,
     next_upload: AtomicU64,
     commits: Box<[Mutex<()>]>,
+    chunk_cache: Arc<BufferCache<Vec<u8>>>,
+    inline_cache: Arc<BufferCache<Vec<u8>>>,
 }
 
 pub(crate) struct TokioUringStored {
@@ -142,6 +145,8 @@ impl TokioUringStore {
             run: random()?,
             next_upload: AtomicU64::new(0),
             commits: (0..COMMIT_LOCKS).map(|_| Mutex::new(())).collect(),
+            chunk_cache: BufferCache::new(POOL_LIMIT),
+            inline_cache: BufferCache::new(POOL_LIMIT),
         }))
     }
 
@@ -364,8 +369,8 @@ impl TokioUringStore {
             };
             file.set_max_buf_size(self.geometry.chunk());
 
-            let mut buf = BytesMut::zeroed(INLINE_READ);
-            let n = read_up_to(&mut file, &mut buf).await?;
+            let mut buf = self.inline_cache.take(|| vec![0u8; INLINE_READ]);
+            let n = read_up_to(&mut file, &mut buf[..INLINE_READ]).await?;
             let header = Header::decode(&buf[..n], &self.geometry).ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -375,8 +380,7 @@ impl TokioUringStore {
 
             let parts = self.geometry.parts(header.size);
             if parts == 1 && header.size > 0 && n >= HEADER + header.size as usize {
-                buf.truncate(HEADER + header.size as usize);
-                let inline = buf.freeze().slice(HEADER..);
+                let inline = Bytes::from_owner(buf).slice(HEADER..HEADER + header.size as usize);
                 return Ok(TokioUringStored {
                     files: Vec::new(),
                     inline: Some(inline),
@@ -495,12 +499,19 @@ impl TokioUringStore {
         }
     }
 
+    fn take_chunk_bufs(&self) -> Vec<Recycled<Vec<u8>>> {
+        let chunk = self.geometry.chunk();
+        (0..self.geometry.drives())
+            .map(|_| self.chunk_cache.take(|| vec![0u8; chunk]))
+            .collect()
+    }
+
     async fn start_round(
         &self,
         upload: &mut Upload,
         filled: usize,
-        bufs: Vec<Vec<u8>>,
-    ) -> io::Result<tokio::task::JoinHandle<io::Result<Vec<Vec<u8>>>>> {
+        bufs: Vec<Recycled<Vec<u8>>>,
+    ) -> io::Result<tokio::task::JoinHandle<io::Result<Vec<Recycled<Vec<u8>>>>>> {
         assert!(!upload.ended, "a short round ends the upload");
         for part in 0..self.geometry.parts(filled as u64) {
             if upload.parts[part].is_none() {
@@ -552,8 +563,9 @@ impl TokioUringStore {
         // mainline Tokio's `io_uring`-backed `fs::write` + `fs::rename`!
         let mut body = match body {
             DirectBody::Empty => {
+                let buf = self.inline_cache.take(|| vec![0u8; INLINE_READ]);
                 return self
-                    .put_small_uring(object, id, first, Vec::new(), mode)
+                    .put_small_uring(object, id, first, buf, HEADER, mode)
                     .await;
             }
             DirectBody::Fallback(body) => body,
@@ -569,21 +581,32 @@ impl TokioUringStore {
             && len <= self.geometry.unit() as u64
             && !matches!(mode, PayloadMode::AwsChunked(_))
         {
-            let mut data = Vec::with_capacity(HEADER + len as usize);
-            data.resize(HEADER, 0);
+            let total = HEADER + len as usize;
+            let mut data = if total <= INLINE_READ {
+                self.inline_cache.take(|| vec![0u8; INLINE_READ])
+            } else if total <= self.geometry.chunk() {
+                let chunk = self.geometry.chunk();
+                self.chunk_cache.take(|| vec![0u8; chunk])
+            } else {
+                BufferCache::new(0).take(|| vec![0u8; total])
+            };
+            let mut filled = 0usize;
             while let Some(frame) = body.frame().await {
                 let frame = frame.map_err(|e| StoreError::Io(io::Error::other(e)))?;
                 if let Ok(chunk) = frame.into_data() {
-                    if chunk.len() > HEADER + len as usize - data.len() {
+                    if chunk.len() > len as usize - filled {
                         return Err(ApiError::BAD_REQUEST.into());
                     }
-                    data.extend_from_slice(&chunk);
+                    data[HEADER + filled..HEADER + filled + chunk.len()].copy_from_slice(&chunk);
+                    filled += chunk.len();
                 }
             }
-            if data.len() != HEADER + len as usize {
+            if filled != len as usize {
                 return Err(ApiError::BAD_REQUEST.into());
             }
-            return self.put_small_uring(object, id, first, data, mode).await;
+            return self
+                .put_small_uring(object, id, first, data, total, mode)
+                .await;
         }
 
         let mut upload = Upload {
@@ -615,9 +638,7 @@ impl TokioUringStore {
                 _ => None,
             };
 
-            let mut bufs: Vec<Vec<u8>> = (0..geometry.drives())
-                .map(|_| vec![0u8; geometry.chunk()])
-                .collect();
+            let mut bufs = self.take_chunk_bufs();
             let mut filled = 0usize;
 
             while let Some(frame) = body.frame().await {
@@ -646,13 +667,7 @@ impl TokioUringStore {
                         filled += produced;
                         if filled == round_len {
                             writes.push(self.start_round(&mut upload, filled, bufs).await?);
-                            bufs = writes
-                                .next(|| {
-                                    (0..geometry.drives())
-                                        .map(|_| vec![0u8; geometry.chunk()])
-                                        .collect()
-                                })
-                                .await?;
+                            bufs = writes.next(|| self.take_chunk_bufs()).await?;
                             filled = 0;
                         }
                     }
@@ -673,13 +688,7 @@ impl TokioUringStore {
                         slice = &slice[take..];
                         if filled == round_len {
                             writes.push(self.start_round(&mut upload, filled, bufs).await?);
-                            bufs = writes
-                                .next(|| {
-                                    (0..geometry.drives())
-                                        .map(|_| vec![0u8; geometry.chunk()])
-                                        .collect()
-                                })
-                                .await?;
+                            bufs = writes.next(|| self.take_chunk_bufs()).await?;
                             filled = 0;
                         }
                     }
@@ -723,17 +732,15 @@ impl TokioUringStore {
         object: &Object,
         id: u128,
         first: usize,
-        mut buf: Vec<u8>,
+        mut buf: Recycled<Vec<u8>>,
+        total: usize,
         mode: PayloadMode,
     ) -> Result<Meta, StoreError> {
-        if buf.is_empty() {
-            buf.resize(HEADER, 0);
-        }
-        let size = (buf.len() - HEADER) as u64;
+        let size = (total - HEADER) as u64;
         match mode {
             PayloadMode::Plain => {}
             PayloadMode::ExpectedSha256(expected) => {
-                let actual: [u8; 32] = Sha256::digest(&buf[HEADER..]).into();
+                let actual: [u8; 32] = Sha256::digest(&buf[HEADER..total]).into();
                 if actual.ct_eq(&expected).unwrap_u8() != 1 {
                     return Err(ApiError::PAYLOAD_MISMATCH.into());
                 }
@@ -754,7 +761,7 @@ impl TokioUringStore {
             .join(object.bucket.file_rel(&staged_name));
 
         // Mainline Tokio `io_uring` `OpenAt` + `Write`!
-        match fs::write(&staged_path, &buf).await {
+        match fs::write(&staged_path, &buf[..total]).await {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 return Err(ApiError::NO_SUCH_BUCKET.into());
@@ -858,7 +865,7 @@ impl TokioUringStore {
         }
         let geometry = self.geometry;
         let files = Arc::new(stored.files);
-        let cache = BufferCache::new(self.window.saturating_mul(files.len()));
+        let cache = self.chunk_cache.clone();
         Body::from_stream(ReadAhead::new(
             geometry.rounds(&range),
             self.window,
@@ -882,7 +889,8 @@ impl TokioUringStore {
                                 let offset =
                                     read.offset + if part == 0 { HEADER as u64 } else { 0 };
                                 guard.seek(SeekFrom::Start(offset)).await?;
-                                let mut buf = cache.take(|| vec![0u8; read.needed]);
+                                let chunk = geometry.chunk();
+                                let mut buf = cache.take(|| vec![0u8; chunk]);
                                 if buf.len() < read.needed {
                                     buf.resize(read.needed, 0);
                                 }

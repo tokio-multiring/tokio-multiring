@@ -9,6 +9,7 @@ use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::ops::Range;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::PathBuf;
 use std::ptr::NonNull;
@@ -25,7 +26,7 @@ use subtle::ConstantTimeEq;
 use tokio::sync::Mutex;
 use tokio::task::spawn_blocking;
 
-use crate::download::{BufferCache, ReadAhead};
+use crate::download::{BufferCache, ReadAhead, Recycled};
 use crate::error::{ApiError, StoreError};
 use crate::join::join_all;
 use crate::name::{Bucket, Object, PART_PREFIX, UPLOAD_PREFIX, decode_key};
@@ -36,6 +37,7 @@ use crate::upload::WriteBehind;
 const OPEN_ATTEMPTS: usize = 8;
 const COMMIT_LOCKS: usize = 256;
 const INLINE_READ: usize = 16 * 1024;
+const POOL_LIMIT: usize = 256;
 
 /// Page-aligned heap buffer so `--direct` works cleanly with `O_DIRECT`.
 struct AlignedBuf {
@@ -91,6 +93,8 @@ pub struct TokioStore {
     run: u64,
     next_upload: AtomicU64,
     commits: Box<[Mutex<()>]>,
+    chunk_cache: Arc<BufferCache<AlignedBuf>>,
+    inline_cache: Arc<BufferCache<AlignedBuf>>,
 }
 
 pub(crate) struct TokioStored {
@@ -103,6 +107,7 @@ struct Staged {
     file: Arc<File>,
     path: PathBuf,
     padded: bool,
+    preallocated: u64,
 }
 
 struct Upload {
@@ -110,6 +115,7 @@ struct Upload {
     object: Object,
     first: usize,
     parts: Vec<Option<Staged>>,
+    expected_size: Option<u64>,
     size: u64,
     ended: bool,
 }
@@ -182,6 +188,8 @@ impl TokioStore {
             run: random()?,
             next_upload: AtomicU64::new(0),
             commits: (0..COMMIT_LOCKS).map(|_| Mutex::new(())).collect(),
+            chunk_cache: BufferCache::new(POOL_LIMIT),
+            inline_cache: BufferCache::new(POOL_LIMIT),
         }))
     }
 
@@ -320,6 +328,7 @@ impl TokioStore {
         let start_after = start_after.map(str::to_owned);
         let geometry = self.geometry;
         let flags = self.open_read_flags();
+        let inline_cache = self.inline_cache.clone();
 
         let page = spawn_blocking(move || -> io::Result<ListPage> {
             let mut entries = Vec::new();
@@ -366,7 +375,7 @@ impl TokioStore {
                     Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                     Err(e) => return Err(e),
                 };
-                if let Ok(header) = Self::read_header_sync(&file, &geometry) {
+                if let Ok(header) = Self::read_header_sync(&file, &geometry, &inline_cache) {
                     contents.push(ListedObject {
                         key,
                         meta: Meta {
@@ -389,10 +398,14 @@ impl TokioStore {
         Ok(page)
     }
 
-    fn read_header_sync(file: &File, geometry: &Geometry) -> io::Result<Header> {
-        let mut buf = AlignedBuf::new(HEADER);
-        file.read_exact_at(buf.as_mut_slice(), 0)?;
-        Header::decode(buf.as_slice(), geometry).ok_or_else(|| {
+    fn read_header_sync(
+        file: &File,
+        geometry: &Geometry,
+        inline_cache: &Arc<BufferCache<AlignedBuf>>,
+    ) -> io::Result<Header> {
+        let mut buf = inline_cache.take(|| AlignedBuf::new(INLINE_READ));
+        file.read_exact_at(&mut buf.as_mut_slice()[..HEADER], 0)?;
+        Header::decode(&buf.as_slice()[..HEADER], geometry).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
                 "not an object stored with this arrangement of drives",
@@ -406,6 +419,7 @@ impl TokioStore {
         let bucket_path = self.roots[0].join(object.bucket.as_str());
         let geometry = self.geometry;
         let flags = self.open_read_flags();
+        let inline_cache = self.inline_cache.clone();
 
         spawn_blocking(move || -> Result<Meta, StoreError> {
             let file = match OpenOptions::new()
@@ -423,7 +437,7 @@ impl TokioStore {
                 }
                 Err(e) => return Err(e.into()),
             };
-            let header = Self::read_header_sync(&file, &geometry)?;
+            let header = Self::read_header_sync(&file, &geometry, &inline_cache)?;
             Ok(Meta {
                 size: header.size,
                 modified: header.modified,
@@ -439,6 +453,7 @@ impl TokioStore {
         let object = object.clone();
         let geometry = self.geometry;
         let flags = self.open_read_flags();
+        let inline_cache = self.inline_cache.clone();
 
         spawn_blocking(move || -> Result<TokioStored, StoreError> {
             let first_path = roots[first % roots.len()].join(object.path_rel());
@@ -460,7 +475,7 @@ impl TokioStore {
                     }
                     Err(e) => return Err(e.into()),
                 };
-                let mut buf = AlignedBuf::new(INLINE_READ);
+                let mut buf = inline_cache.take(|| AlignedBuf::new(INLINE_READ));
                 let n = file.read_at(buf.as_mut_slice(), 0)?;
                 let header = Header::decode(&buf.as_slice()[..n], &geometry).ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidData, "invalid object header")
@@ -509,6 +524,7 @@ impl TokioStore {
         let object = object.clone();
         let geometry = self.geometry;
         let flags = self.open_read_flags();
+        let inline_cache = self.inline_cache.clone();
 
         spawn_blocking(move || -> Result<(), StoreError> {
             let first_path = roots[first % roots.len()].join(object.path_rel());
@@ -518,7 +534,7 @@ impl TokioStore {
                     .custom_flags(flags)
                     .open(&first_path)
                     .ok()
-                    .and_then(|f| Self::read_header_sync(&f, &geometry).ok())
+                    .and_then(|f| Self::read_header_sync(&f, &geometry, &inline_cache).ok())
             } else {
                 None
             };
@@ -556,13 +572,38 @@ impl TokioStore {
             .join(upload.object.bucket.file_rel(&name));
         let flags = self.open_write_flags();
         let path_clone = path.clone();
-        let file = join_io(
-            spawn_blocking(move || {
-                OpenOptions::new()
+        let prealloc = upload
+            .expected_size
+            .filter(|&expected| expected > self.geometry.unit() as u64)
+            .map(|expected| {
+                let bytes = self.geometry.part_len(expected, part)
+                    + if part == 0 { HEADER as u64 } else { 0 };
+                bytes.next_multiple_of(BLOCK as u64)
+            })
+            .unwrap_or(0);
+        let (file, preallocated) = join_io(
+            spawn_blocking(move || -> io::Result<(File, u64)> {
+                let file = OpenOptions::new()
                     .write(true)
                     .create_new(true)
                     .custom_flags(flags)
-                    .open(&path_clone)
+                    .open(&path_clone)?;
+                let mut done = 0u64;
+                if prealloc > 0 {
+                    // SAFETY: `file` is a valid open descriptor and `prealloc` fits in off_t.
+                    let rc = unsafe { libc::fallocate(file.as_raw_fd(), 0, 0, prealloc as i64) };
+                    if rc == 0 {
+                        done = prealloc;
+                    } else {
+                        let err = io::Error::last_os_error();
+                        if err.raw_os_error() != Some(libc::EOPNOTSUPP) {
+                            drop(file);
+                            let _ = std::fs::remove_file(&path_clone);
+                            return Err(err);
+                        }
+                    }
+                }
+                Ok((file, done))
             })
             .await,
         )?;
@@ -570,6 +611,7 @@ impl TokioStore {
             file: Arc::new(file),
             path,
             padded: false,
+            preallocated,
         })
     }
 
@@ -593,12 +635,19 @@ impl TokioStore {
         .await;
     }
 
+    fn take_chunk_bufs(&self) -> Vec<Recycled<AlignedBuf>> {
+        let chunk = self.geometry.chunk();
+        (0..self.geometry.drives())
+            .map(|_| self.chunk_cache.take(|| AlignedBuf::new(chunk)))
+            .collect()
+    }
+
     async fn start_round(
         &self,
         upload: &mut Upload,
         filled: usize,
-        bufs: Vec<AlignedBuf>,
-    ) -> io::Result<tokio::task::JoinHandle<io::Result<Vec<AlignedBuf>>>> {
+        bufs: Vec<Recycled<AlignedBuf>>,
+    ) -> io::Result<tokio::task::JoinHandle<io::Result<Vec<Recycled<AlignedBuf>>>>> {
         assert!(!upload.ended, "a short round ends the upload");
         let round = upload.size / self.geometry.round_len() as u64;
         let chunk = self.geometry.chunk() as u64;
@@ -650,11 +699,18 @@ impl TokioStore {
         mode: PayloadMode,
     ) -> Result<Meta, StoreError> {
         let number = self.next_upload.fetch_add(1, Ordering::Relaxed);
+        let expected_size = match (&body, &mode) {
+            (DirectBody::Empty, _) => Some(0),
+            (_, PayloadMode::AwsChunked(spec)) => spec.decoded_len,
+            (DirectBody::Fallback(body), _) => http_body::Body::size_hint(body).exact(),
+            (DirectBody::Direct(_), _) => None,
+        };
         let mut upload = Upload {
             id: u128::from(self.run) << 64 | u128::from(number),
             object: object.clone(),
             first: object.first_drive(self.roots.len()),
             parts: self.roots.iter().map(|_| None).collect(),
+            expected_size,
             size: 0,
             ended: false,
         };
@@ -703,9 +759,7 @@ impl TokioStore {
                     }
                 }
                 DirectBody::Fallback(mut body) => {
-                    let mut bufs: Vec<AlignedBuf> = (0..geometry.drives())
-                        .map(|_| AlignedBuf::new(geometry.chunk()))
-                        .collect();
+                    let mut bufs = self.take_chunk_bufs();
                     let mut filled = 0usize;
                     while let Some(frame) = body.frame().await {
                         let frame = match frame {
@@ -734,13 +788,7 @@ impl TokioStore {
                                 filled += produced;
                                 if filled == round_len {
                                     writes.push(self.start_round(&mut upload, filled, bufs).await?);
-                                    bufs = writes
-                                        .next(|| {
-                                            (0..geometry.drives())
-                                                .map(|_| AlignedBuf::new(geometry.chunk()))
-                                                .collect()
-                                        })
-                                        .await?;
+                                    bufs = writes.next(|| self.take_chunk_bufs()).await?;
                                     filled = 0;
                                 }
                             }
@@ -761,13 +809,7 @@ impl TokioStore {
                                 slice = &slice[take..];
                                 if filled == round_len {
                                     writes.push(self.start_round(&mut upload, filled, bufs).await?);
-                                    bufs = writes
-                                        .next(|| {
-                                            (0..geometry.drives())
-                                                .map(|_| AlignedBuf::new(geometry.chunk()))
-                                                .collect()
-                                        })
-                                        .await?;
+                                    bufs = writes.next(|| self.take_chunk_bufs()).await?;
                                     filled = 0;
                                 }
                             }
@@ -824,7 +866,16 @@ impl TokioStore {
         mode: PayloadMode,
     ) -> Result<Meta, StoreError> {
         let total = HEADER + len;
-        let mut buf = AlignedBuf::new(total.next_multiple_of(BLOCK));
+        let aligned = total.next_multiple_of(BLOCK);
+        let write_len = if self.direct { aligned } else { total };
+        let mut buf = if aligned <= INLINE_READ {
+            self.inline_cache.take(|| AlignedBuf::new(INLINE_READ))
+        } else if aligned <= self.geometry.chunk() {
+            let chunk = self.geometry.chunk();
+            self.chunk_cache.take(|| AlignedBuf::new(chunk))
+        } else {
+            BufferCache::new(0).take(|| AlignedBuf::new(aligned))
+        };
         let mut filled = 0;
         while let Some(frame) = body.frame().await {
             let frame = frame.map_err(|e| StoreError::Io(io::Error::other(e)))?;
@@ -852,6 +903,9 @@ impl TokioStore {
             id: upload.id,
         };
         buf.as_mut_slice()[..HEADER].copy_from_slice(&header.encode(&self.geometry));
+        if write_len > total {
+            buf.as_mut_slice()[total..write_len].fill(0);
+        }
         upload.size = len as u64;
         upload.parts[0] = match self.stage(&upload, 0).await {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -860,10 +914,8 @@ impl TokioStore {
             other => Some(other?),
         };
         let file = upload.parts[0].as_ref().expect("staged above").file.clone();
-        let direct = self.direct;
         let written = join_io(
             spawn_blocking(move || {
-                let write_len = if direct { buf.len } else { total };
                 file.write_all_at(&buf.as_slice()[..write_len], 0)?;
                 if write_len != total {
                     file.set_len(total as u64)?;
@@ -900,8 +952,10 @@ impl TokioStore {
             let Some(staged) = staged else { continue };
             let file = staged.file.clone();
             let padded = staged.padded;
+            let preallocated = staged.preallocated;
             let part_size = geometry.part_len(upload.size, part);
             let old_path = staged.path.clone();
+            let inline_cache = self.inline_cache.clone();
             let new_path = if part > 0 {
                 Some(
                     self.drive_root(upload.first, part)
@@ -911,18 +965,18 @@ impl TokioStore {
                 None
             };
             sync_tasks.push(spawn_blocking(move || -> io::Result<()> {
-                if padded {
-                    let target_len = if part == 0 {
-                        HEADER as u64 + part_size
-                    } else {
-                        part_size
-                    };
+                let target_len = if part == 0 {
+                    HEADER as u64 + part_size
+                } else {
+                    part_size
+                };
+                if padded || preallocated > target_len {
                     file.set_len(target_len)?;
                 }
                 if part == 0 {
-                    let mut hdr = AlignedBuf::new(HEADER);
-                    hdr.as_mut_slice().copy_from_slice(&encoded);
-                    file.write_all_at(hdr.as_slice(), 0)?;
+                    let mut hdr = inline_cache.take(|| AlignedBuf::new(INLINE_READ));
+                    hdr.as_mut_slice()[..HEADER].copy_from_slice(&encoded);
+                    file.write_all_at(&hdr.as_slice()[..HEADER], 0)?;
                 }
                 file.sync_data()?;
                 if let Some(new_path) = new_path {
@@ -956,6 +1010,7 @@ impl TokioStore {
         let object = upload.object.clone();
         let first = upload.first;
         let flags = self.open_read_flags();
+        let inline_cache = self.inline_cache.clone();
 
         join_io(
             spawn_blocking(move || -> io::Result<()> {
@@ -965,7 +1020,7 @@ impl TokioStore {
                         .custom_flags(flags)
                         .open(&final_first)
                         .ok()
-                        .and_then(|f| Self::read_header_sync(&f, &geometry).ok())
+                        .and_then(|f| Self::read_header_sync(&f, &geometry, &inline_cache).ok())
                 } else {
                     None
                 };
@@ -994,7 +1049,7 @@ impl TokioStore {
         }
         let geometry = self.geometry;
         let files = Arc::new(stored.files);
-        let cache = BufferCache::new(self.window.saturating_mul(files.len()));
+        let cache = self.chunk_cache.clone();
         Body::from_stream(ReadAhead::new(
             geometry.rounds(&range),
             self.window,
@@ -1016,9 +1071,10 @@ impl TokioStore {
                                 let file = file.expect("read part has a file");
                                 let offset =
                                     read.offset + if part == 0 { HEADER as u64 } else { 0 };
+                                let chunk = geometry.chunk();
                                 let buf = join_io(
                                     spawn_blocking(move || -> io::Result<_> {
-                                        let mut buf = cache.take(|| AlignedBuf::new(read.limit));
+                                        let mut buf = cache.take(|| AlignedBuf::new(chunk));
                                         if buf.len < read.limit {
                                             *buf = AlignedBuf::new(read.limit);
                                         }
