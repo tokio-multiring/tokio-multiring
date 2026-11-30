@@ -629,6 +629,22 @@ impl MultiRing {
         self.unit(Operation::Truncate { fd, len })
     }
 
+    /// Preallocates or manipulates space in `fd`, as `fallocate(2)` does.
+    pub fn fallocate(
+        &self,
+        fd: Arc<OwnedFd>,
+        mode: i32,
+        offset: u64,
+        len: u64,
+    ) -> impl Future<Output = io::Result<()>> + Send + use<> {
+        self.unit(Operation::Fallocate {
+            fd,
+            mode,
+            offset,
+            len,
+        })
+    }
+
     /// Runs an operation whose result carries nothing but success.
     fn unit(&self, operation: Operation) -> impl Future<Output = io::Result<()>> + Send + use<> {
         let op = Op::new(self, operation);

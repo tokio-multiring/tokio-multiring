@@ -67,6 +67,7 @@ struct Upload {
     object: Object,
     first: usize,
     parts: Vec<Option<Staged>>,
+    expected_size: Option<u64>,
     size: u64,
     ended: bool,
 }
@@ -80,6 +81,7 @@ struct Staged {
     file: Arc<OwnedFd>,
     path: CString,
     padded: bool,
+    preallocated: u64,
 }
 
 fn part_name(id: u128, part: usize) -> String {
@@ -595,24 +597,53 @@ impl MultiRingStore {
         let path = upload.object.bucket.file(&name);
         let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_DIRECT;
         let drive = self.drive(upload.first, part);
-        let file = self
-            .multiring
-            .open_at(drive, path.clone(), flags, 0o644)
-            .await?;
+        let file = Arc::new(
+            self.multiring
+                .open_at(drive, path.clone(), flags, 0o644)
+                .await?,
+        );
+        let mut preallocated = 0u64;
+        if let Some(expected) = upload.expected_size
+            && expected > self.geometry.unit() as u64
+        {
+            let part_bytes =
+                self.geometry.part_len(expected, part) + if part == 0 { HEADER as u64 } else { 0 };
+            let aligned = part_bytes.next_multiple_of(BLOCK as u64);
+            if aligned > 0 {
+                match self.multiring.fallocate(file.clone(), 0, 0, aligned).await {
+                    Ok(()) => preallocated = aligned,
+                    Err(e) if e.kind() == io::ErrorKind::Unsupported => {}
+                    Err(e) if e.raw_os_error() == Some(libc::EOPNOTSUPP) => {}
+                    Err(e) => {
+                        let _ = self
+                            .multiring
+                            .unlink_at(self.drive(upload.first, part), path)
+                            .await;
+                        return Err(e);
+                    }
+                }
+            }
+        }
         Ok(Staged {
-            file: Arc::new(file),
+            file,
             path,
             padded: false,
+            preallocated,
         })
     }
 
-    async fn begin(&self, object: &Object) -> Result<Upload, StoreError> {
+    async fn begin(
+        &self,
+        object: &Object,
+        expected_size: Option<u64>,
+    ) -> Result<Upload, StoreError> {
         let number = self.next_upload.fetch_add(1, Ordering::Relaxed);
         let mut upload = Upload {
             id: u128::from(self.run) << 64 | u128::from(number),
             object: object.clone(),
             first: object.first_drive(self.drives.len()),
             parts: self.drives.iter().map(|_| None).collect(),
+            expected_size,
             size: 0,
             ended: false,
         };
@@ -701,8 +732,8 @@ impl MultiRingStore {
             .expect("an upload has a first part");
 
         let first = async {
-            if staged_first.padded {
-                let len = HEADER as u64 + self.geometry.part_len(upload.size, 0);
+            let len = HEADER as u64 + self.geometry.part_len(upload.size, 0);
+            if staged_first.padded || staged_first.preallocated > len {
                 self.multiring
                     .truncate(staged_first.file.clone(), len)
                     .await?;
@@ -721,8 +752,8 @@ impl MultiRingStore {
             .skip(1)
             .filter_map(|(part, staged)| Some((part, staged.as_ref()?)))
             .map(|(part, staged)| async move {
-                if staged.padded {
-                    let len = self.geometry.part_len(upload.size, part);
+                let len = self.geometry.part_len(upload.size, part);
+                if staged.padded || staged.preallocated > len {
                     self.multiring.truncate(staged.file.clone(), len).await?;
                 }
                 self.multiring.fdatasync(staged.file.clone()).await?;
@@ -796,7 +827,13 @@ impl MultiRingStore {
         body: DirectBody,
         mode: PayloadMode,
     ) -> Result<Meta, StoreError> {
-        let mut upload = self.begin(object).await?;
+        let expected_size = match (&body, &mode) {
+            (DirectBody::Empty, _) => Some(0),
+            (_, PayloadMode::AwsChunked(spec)) => spec.decoded_len,
+            (DirectBody::Direct(direct), _) => direct.remaining(),
+            (DirectBody::Fallback(body), _) => http_body::Body::size_hint(body).exact(),
+        };
+        let mut upload = self.begin(object, expected_size).await?;
         let scratch = match body {
             DirectBody::Empty => {
                 match mode {

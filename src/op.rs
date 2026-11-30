@@ -145,6 +145,12 @@ pub(crate) enum Operation {
         fd: Arc<OwnedFd>,
         len: u64,
     },
+    Fallocate {
+        fd: Arc<OwnedFd>,
+        mode: i32,
+        offset: u64,
+        len: u64,
+    },
 }
 
 impl Operation {
@@ -284,6 +290,15 @@ impl Operation {
             Operation::Truncate { fd, len } => {
                 opcode::Ftruncate::new(types::Fd(fd.as_raw_fd()), *len).build()
             }
+            Operation::Fallocate {
+                fd,
+                mode,
+                offset,
+                len,
+            } => opcode::Fallocate::new(types::Fd(fd.as_raw_fd()), *len)
+                .mode(*mode)
+                .offset(*offset)
+                .build(),
         }
     }
 }

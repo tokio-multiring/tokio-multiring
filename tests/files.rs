@@ -104,3 +104,29 @@ fn opening_a_missing_file_fails() {
     });
     std::fs::remove_dir(&path).unwrap();
 }
+
+#[test]
+fn fallocate_preallocates_a_file() {
+    let (path, dir) = scratch_dir("fallocate");
+    let (runtime, multiring) = runtime(Config::default());
+    runtime.block_on(async {
+        let flags = libc::O_RDWR | libc::O_CREAT | libc::O_EXCL;
+        let file = Arc::new(
+            multiring
+                .open_at(dir.clone(), c("prealloc"), flags, 0o644)
+                .await
+                .unwrap(),
+        );
+        multiring
+            .fallocate(file.clone(), 0, 0, 16 * 4096)
+            .await
+            .unwrap();
+        assert_eq!(multiring.stat(file.clone()).await.unwrap().size, 16 * 4096);
+        let (written, _) = multiring.write_at(file.clone(), b"ok".to_vec(), 4096).await;
+        assert_eq!(written.unwrap(), 2);
+        multiring.truncate(file.clone(), 4098).await.unwrap();
+        assert_eq!(multiring.stat(file).await.unwrap().size, 4098);
+        multiring.unlink_at(dir, c("prealloc")).await.unwrap();
+    });
+    std::fs::remove_dir(&path).unwrap();
+}
