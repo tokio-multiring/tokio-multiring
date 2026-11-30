@@ -291,18 +291,18 @@ nothing on large ones, at the cost of one spinning core per domain. One
 kernel SQ thread tops out near 450k 4 KiB reads per second however many
 workers share it.
 
-Unified Axum S3 (`s3-axum`, same `axum::Router` + middleware, **zero IOPOLL threads**, `bench/run.py` 5 interleaved reps, `WARMUP=2`, `SECONDS=6`, `VERIFY=1`, binary `GiB/s = mib_s / 1024`, November 2026):
+Unified Axum S3 (`s3-axum`, same `axum::Router` + middleware, **zero IOPOLL threads**, `bench/run.py` 5 interleaved reps, `WARMUP=2`, `SECONDS=6`, `VERIFY=1`, store-wide buffer pools + `fallocate`, `--window 4 --write-window 1`, binary `GiB/s = mib_s / 1024`, November 2026):
 
-| Case | `s3-axum` (`multiring`) | `s3-axum` (`tokio-uring`) | `s3-axum` (`tokio --direct`) | `s3-axum` (`tokio` buffered) |
-|---|---|---|---|---|
-| GET 16 MiB over 100G, 2w, 16c | **11.51 GiB/s** (100G wire), p99 28.1 ms, **1.41c** | 2.61 GiB/s, p99 113 ms, 1.83c | 2.37 GiB/s, p99 169 ms, 1.89c | 2.11 GiB/s, p99 210 ms, 1.86c |
-| GET 16 MiB over 100G, 1w, 16c | **8.45 GiB/s** (~73 Gbps), p99 35.4 ms, **0.99c** | 1.63 GiB/s, p99 189 ms, 0.99c | 1.32 GiB/s, p99 259 ms, 1.00c | 1.24 GiB/s, p99 330 ms, 0.99c |
-| GET 16 MiB over 100G, 4w, 32c | **11.48 GiB/s** (100G wire), p99 94.6 ms, **1.54c** | 3.44 GiB/s, p99 178 ms, 2.80c | 4.01 GiB/s, p99 223 ms, 3.36c | 3.35 GiB/s, p99 267 ms, 3.20c |
-| PUT 16 MiB over 100G, 4w, 32c | **5.46 GiB/s**, p99 160 ms, **3.17c** | 3.57 GiB/s, p99 227 ms, 3.81c | 3.35 GiB/s, p99 323 ms, 3.65c | 3.26 GiB/s, p99 318 ms, 3.73c |
-| GET 4 KiB over 100G, 4w, 32c | **91.7k req/s**, p50 346 µs, p99 454 µs | 33.2k req/s, p99 1.30 ms (page cache) | 42.9k req/s, p99 1.26 ms | 49.5k req/s, p99 1.09 ms (page cache) |
-| PUT 4 KiB over 100G, 4w, 32c | **11.0k req/s**, p50 2.33 ms, p99 8.07 ms, 2.82c | 7.87k req/s, p50 4.00 ms, p99 6.43 ms, 2.59c | 9.04k req/s, p50 3.27 ms, p99 8.17 ms, 2.98c | 8.89k req/s, p50 3.05 ms, p99 10.8 ms, 2.74c |
-| PUT 4 KiB over loopback, 4w, 32c | **11.1k req/s**, p50 2.31 ms, p99 8.00 ms, 2.84c | 7.92k req/s, p50 3.99 ms, p99 6.39 ms, 2.58c | 9.15k req/s, p50 3.21 ms, p99 8.25 ms, 3.01c | 8.82k req/s, p50 3.03 ms, p99 11.4 ms, 2.72c |
-| GET 4 KiB over loopback, 4w, 32c | **86.9k req/s**, p50 366 µs, p99 473 µs | 33.8k req/s, p99 1.29 ms (page cache) | 41.5k req/s, p99 1.31 ms | 49.2k req/s, p99 1.12 ms (page cache) |
+| Case | `s3-axum` (`multiring`) | `s3-axum` (`multiring-sidecar`) | `s3-axum` (`tokio-uring`) | `s3-axum` (`tokio --direct`) | `s3-axum` (`tokio` buffered) |
+|---|---|---|---|---|---|
+| GET 16 MiB over 100G, 2w, 16c | **11.51 GiB/s** (100G wire), p99 25.3 ms, **1.18c** | 11.49 GiB/s, p99 28.3 ms, 1.31c | 2.64 GiB/s, p99 113 ms, 1.78c | 4.70 GiB/s, p99 86.4 ms, 1.98c | 3.82 GiB/s, p99 110 ms, 1.98c |
+| GET 16 MiB over 100G, 1w, 16c | **8.56 GiB/s** (~74 Gbps), p99 33.2 ms, **0.99c** | 8.55 GiB/s, p99 34.4 ms, 0.99c | 1.72 GiB/s, p99 167 ms, 0.99c | 2.54 GiB/s, p99 129 ms, 0.99c | 2.20 GiB/s, p99 193 ms, 0.99c |
+| GET 16 MiB over 100G, 4w, 32c | **11.47 GiB/s** (100G wire), p99 93.5 ms, **1.44c** | 11.45 GiB/s, p99 95.0 ms, 1.91c | 3.41 GiB/s, p99 183 ms, 2.60c | 8.91 GiB/s, p99 94.3 ms, 3.92c | 6.94 GiB/s, p99 135 ms, 3.93c |
+| PUT 16 MiB over 100G, 4w, 32c | **6.12 GiB/s**, p50 75.3 ms, **3.39c** (`7.27 GiB/s`, `3.16c`, p99 99 ms at `512 KiB`) | 6.19 GiB/s, p50 74.4 ms, 3.38c (`7.40 GiB/s` at `512 KiB`) | 3.67 GiB/s, p99 195 ms, 3.81c | 5.75 GiB/s, p99 152 ms, 3.85c | 4.60 GiB/s, p99 195 ms, 3.83c |
+| GET 4 KiB over 100G, 4w, 32c | **90.6k req/s**, p50 350 µs, p99 463 µs | 86.7k req/s, p50 363 µs, p99 534 µs | 34.0k req/s, p99 1.27 ms (page cache) | 42.4k req/s, p99 1.27 ms | 50.5k req/s, p99 1.07 ms (page cache) |
+| PUT 4 KiB over 100G, 4w, 32c | **11.0k req/s**, p50 2.33 ms, p99 8.20 ms, 2.82c | 10.7k req/s, p50 2.54 ms, p99 7.32 ms, 2.77c | 7.87k req/s, p50 4.02 ms, p99 6.50 ms, 2.58c | 9.02k req/s, p50 3.24 ms, p99 8.48 ms, 2.94c | 8.78k req/s, p50 3.04 ms, p99 11.4 ms, 2.69c |
+| PUT 4 KiB over loopback, 4w, 32c | **11.2k req/s**, p50 2.32 ms, p99 7.75 ms, 2.84c | — | 7.86k req/s, p50 4.02 ms, p99 6.42 ms, 2.56c | 9.18k req/s, p50 3.19 ms, p99 8.24 ms, 3.01c | 8.79k req/s, p50 3.09 ms, p99 10.9 ms, 2.74c |
+| GET 4 KiB over loopback, 4w, 32c | **87.4k req/s**, p50 365 µs, p99 468 µs | — | 34.2k req/s, p99 1.27 ms (page cache) | 41.3k req/s, p99 1.32 ms | 49.2k req/s, p99 1.11 ms (page cache) |
 
 ## What the server does not do
 
@@ -351,9 +351,12 @@ Suggested order: directory sync and timeouts, then listing, then
   `-C force-frame-pointers=yes` in `RUSTFLAGS`.
 - Work handed to a busy worker by another thread (a cancel, a socket
   dropped elsewhere) waits for that worker's next look at its ring.
-- Uploads got about 4% slower over loopback with write-behind. Writes that
-  extend a file are punted to kernel worker threads; preallocating parts when
-  the length is known is untried.
+- Preallocating large uploads with `fallocate(mode=0)` lifts both `multiring`
+  (+10%) and `tokio --direct` (+15%) and avoids `io-wq` punts on XFS, but
+  multi-round write-behind (`--write-window 4`) still hurts `multiring` on XFS
+  due to concurrent unwritten-extent conversions (`5.75` vs `6.12 GiB/s` at
+  1 MiB; `7.27 GiB/s` at 512 KiB). `s3-axum` now defaults `--write-window` to 1
+  while keeping GET read-ahead `--window` at 4.
 - The 64 KiB threshold below which a round is copied instead of sent
   zero-copy is a guess, not a measurement.
 - Small-object PUTs are bound by create, sync and rename per object. Not

@@ -67,38 +67,42 @@ Throughput is reported in binary **GiB/s** (`mib_s / 1024`; 100 GbE TCP payload 
 
 ### End-to-end `s3-axum` (same `axum::Router` + middleware)
 
-These compare complete application stacks (different HTTP engines, buffer ownership, and storage backends; see the controlled ablation below to isolate individual factors). `tokio-uring` and `tokio` (buffered) serve 4 KiB GETs from the Linux page cache; `multiring` and `tokio --direct` read from NVMe via `O_DIRECT`.
+These compare complete application stacks (different HTTP engines, buffer ownership, and storage backends; see the controlled ablation below to isolate individual factors). All three stores use store-wide buffer pools (`256` chunk buffers + `256` inline buffers), `fallocate` preallocation on large uploads (`multiring` and `tokio`), GET read-ahead `--window 4`, and PUT `--write-window 1`. `tokio-uring` and `tokio` (buffered) serve 4 KiB GETs from the Linux page cache; `multiring`, `multiring-sidecar`, and `tokio --direct` read from NVMe via `O_DIRECT`.
 
-| Workload | `s3-axum` (`multiring`) | `s3-axum` (`tokio-uring`) | `s3-axum` (`tokio --direct`) | `s3-axum` (`tokio` buffered) |
-|---|---|---|---|---|
-| GET 16 MiB over 100G, 2w, 16c | **11.51 (11.40–11.52) GiB/s** (100G wire), p99 28.1 ms, **1.41c** (mach 2.68c) | 2.61 (2.56–2.65) GiB/s, p99 113 ms, 1.83c (mach 1.99c) | 2.37 (2.34–2.41) GiB/s, p99 169 ms, 1.89c (mach 2.04c) | 2.11 (2.04–2.12) GiB/s, p99 210 ms, 1.86c (mach 3.55c) |
-| GET 16 MiB over 100G, 1w, 16c | **8.45 (8.32–8.53) GiB/s** (~73 Gbps), p99 35.4 ms, **0.99c** (mach 1.39c) | 1.63 (1.59–1.72) GiB/s, p99 189 ms, 0.99c (mach 1.22c) | 1.32 (1.30–1.34) GiB/s, p99 259 ms, 1.00c (mach 1.22c) | 1.24 (1.19–1.25) GiB/s, p99 330 ms, 0.99c (mach 1.18c) |
-| GET 16 MiB over 100G, 4w, 32c | **11.48 (11.46–11.49) GiB/s** (100G wire), p99 94.6 ms, **1.54c** (mach 4.61c) | 3.44 (3.32–3.50) GiB/s, p99 178 ms, 2.80c (mach 3.00c) | 4.01 (3.87–4.19) GiB/s, p99 223 ms, 3.36c (mach 3.51c) | 3.35 (3.26–3.53) GiB/s, p99 267 ms, 3.20c (mach 3.46c) |
-| PUT 16 MiB over 100G, 4w, 32c | **5.46 (5.34–5.53) GiB/s**, p99 160 ms, **3.17c** (mach 4.29c) | 3.57 (3.48–3.63) GiB/s, p99 227 ms, 3.81c (mach 4.20c) | 3.35 (3.35–3.44) GiB/s, p99 323 ms, 3.65c (mach 4.11c) | 3.26 (3.00–3.31) GiB/s, p99 318 ms, 3.73c (mach 4.22c) |
-| GET 4 KiB over 100G, 4w, 32c | **91.7 (88.1–92.6)k req/s**, p50 346 µs, p99 454 µs, 3.87c | 33.2 (33.0–33.4)k req/s, p99 1.30 ms *(page cache)*, 3.11c | 42.9 (42.2–43.6)k req/s, p99 1.26 ms, 3.71c | 49.5 (48.7–50.6)k req/s, p99 1.09 ms *(page cache)*, 3.67c |
-| GET 4 KiB over loopback, 4w, 32c | **86.9 (85.6–87.4)k req/s**, p50 366 µs, p99 473 µs, 3.79c | 33.8 (32.6–34.3)k req/s, p99 1.29 ms *(page cache)*, 3.21c | 41.5 (39.9–41.9)k req/s, p99 1.31 ms, 3.75c | 49.2 (48.6–50.4)k req/s, p99 1.12 ms *(page cache)*, 3.72c |
-| PUT 4 KiB over 100G, 4w, 32c | **11.0 (10.9–11.0)k req/s**, p50 2.33 ms, p99 8.07 ms, 2.82c | 7.87 (7.84–8.02)k req/s, p50 4.00 ms, p99 6.43 ms, 2.59c | 9.04 (8.86–9.12)k req/s, p50 3.27 ms, p99 8.17 ms, 2.98c | 8.89 (8.73–9.02)k req/s, p50 3.05 ms, p99 10.8 ms, 2.74c |
-| PUT 4 KiB over loopback, 4w, 32c | **11.1 (10.7–11.2)k req/s**, p50 2.31 ms, p99 8.00 ms, 2.84c | 7.92 (7.86–7.96)k req/s, p50 3.99 ms, p99 6.39 ms, 2.58c | 9.15 (9.00–9.18)k req/s, p50 3.21 ms, p99 8.25 ms, 3.01c | 8.82 (8.72–9.04)k req/s, p50 3.03 ms, p99 11.4 ms, 2.72c |
+| Workload | `multiring` | `multiring-sidecar` | `tokio-uring` | `tokio --direct` | `tokio` (buffered) |
+|---|---|---|---|---|---|
+| GET 16 MiB over 100G, 2w, 16c | **11.51 (11.50–11.51) GiB/s** (100G wire), p99 25.3 ms, **1.18c** (mach 2.97c) | 11.49 (11.48–11.51) GiB/s, p99 28.3 ms, 1.31c (mach 2.92c) | 2.64 (2.56–2.68) GiB/s, p99 113 ms, 1.78c (mach 2.08c) | 4.70 (4.63–4.74) GiB/s, p99 86.4 ms, 1.98c (mach 2.31c) | 3.82 (3.72–3.85) GiB/s, p99 110 ms, 1.98c (mach 2.51c) |
+| GET 16 MiB over 100G, 1w, 16c | **8.56 (8.46–8.68) GiB/s** (~74 Gbps), p99 33.2 ms, **0.99c** (mach 1.30c) | 8.55 (8.55–8.60) GiB/s, p99 34.4 ms, 0.99c (mach 1.28c) | 1.72 (1.68–1.73) GiB/s, p99 167 ms, 0.99c (mach 1.36c) | 2.54 (2.51–2.56) GiB/s, p99 129 ms, 0.99c (mach 1.35c) | 2.20 (2.17–2.22) GiB/s, p99 193 ms, 0.99c (mach 1.26c) |
+| GET 16 MiB over 100G, 4w, 32c | **11.47 (11.44–11.48) GiB/s** (100G wire), p99 93.5 ms, **1.44c** (mach 3.59c) | 11.45 (11.45–11.47) GiB/s, p99 95.0 ms, 1.91c (mach 3.94c) | 3.41 (3.36–3.42) GiB/s, p99 183 ms, 2.60c (mach 2.92c) | 8.91 (8.62–9.00) GiB/s, p99 94.3 ms, 3.92c (mach 4.34c) | 6.94 (6.83–6.95) GiB/s, p99 135 ms, 3.93c (mach 4.29c) |
+| PUT 16 MiB over 100G, 4w, 32c | **6.12 (5.90–6.63) GiB/s**, p50 75.3 ms, **3.39c** (mach 5.15c)¹ | 6.19 (5.76–6.70) GiB/s, p50 74.4 ms, 3.38c (mach 5.57c) | 3.67 (3.55–3.68) GiB/s, p99 195 ms, 3.81c (mach 4.44c) | 5.75 (5.50–6.05) GiB/s, p99 152 ms, 3.85c (mach 4.73c) | 4.60 (4.39–4.69) GiB/s, p99 195 ms, 3.83c (mach 4.60c) |
+| GET 4 KiB over 100G, 4w, 32c | **90.6 (88.1–93.5)k req/s**, p50 350 µs, p99 463 µs, 3.83c | 86.7 (83.7–87.1)k req/s, p50 363 µs, p99 534 µs, 3.70c | 34.0 (32.7–34.4)k req/s, p99 1.27 ms *(page cache)*, 3.05c | 42.4 (40.5–43.5)k req/s, p99 1.27 ms, 3.68c | 50.5 (50.0–52.3)k req/s, p99 1.07 ms *(page cache)*, 3.67c |
+| GET 4 KiB over loopback, 4w, 32c | **87.4 (86.8–87.5)k req/s**, p50 365 µs, p99 468 µs, 3.81c | — | 34.2 (34.2–34.5)k req/s, p99 1.27 ms *(page cache)*, 3.18c | 41.3 (41.2–42.1)k req/s, p99 1.32 ms, 3.75c | 49.2 (47.6–50.8)k req/s, p99 1.11 ms *(page cache)*, 3.73c |
+| PUT 4 KiB over 100G, 4w, 32c | **11.0 (10.8–11.0)k req/s**, p50 2.33 ms, p99 8.20 ms, 2.82c | 10.7 (10.7–10.8)k req/s, p50 2.54 ms, p99 7.32 ms, 2.77c | 7.87 (7.65–7.95)k req/s, p50 4.02 ms, p99 6.50 ms, 2.58c | 9.02 (8.93–9.26)k req/s, p50 3.24 ms, p99 8.48 ms, 2.94c | 8.78 (8.68–8.86)k req/s, p50 3.04 ms, p99 11.4 ms, 2.69c |
+| PUT 4 KiB over loopback, 4w, 32c | **11.2 (11.1–11.2)k req/s**, p50 2.32 ms, p99 7.75 ms, 2.84c | — | 7.86 (7.80–7.87)k req/s, p50 4.02 ms, p99 6.42 ms, 2.56c | 9.18 (8.96–9.26)k req/s, p50 3.19 ms, p99 8.24 ms, 3.01c | 8.79 (8.79–9.07)k req/s, p50 3.09 ms, p99 10.9 ms, 2.74c |
+
+¹ With `--buffer-size 524288 --buffers 512` (keeping the 32-connection working set inside the 16 MiB-per-CCX L3 cache), `multiring` reaches **7.27 (6.66–7.48) GiB/s**, p50 65.8 ms, p99 **99.3 ms**, **3.16c** (mach **4.63c**), and `multiring-sidecar` reaches **7.40 GiB/s** (`3.16c`). Default `--buffer-size` stays `1 MiB` because `1 MiB` is ~7% faster / ~14% lower CPU on 100G zero-copy GETs.
 
 ### Controlled ablation (`s3-axum --example ablation`, 100 GbE)
 
-S3 disk ablations use `--direct` (`O_DIRECT`) on `TokioStore` so every stack reads from NVMe. Loopback clients are pinned away from server workers (`taskset -c 8-15,24-31`).
+S3 disk ablations use `--direct` (`O_DIRECT`) on `TokioStore` (with store-wide buffer pooling) so every stack reads from NVMe. Loopback clients are pinned away from server workers (`taskset -c 8-15,24-31`).
 
 | Stack | S3 16 MiB GET (100G, 2w, 16c) | S3 4 KiB GET (100G, 4w, 32c) | Mem 1 MiB GET (100G, 2w, 16c) | Mem 1 MiB GET (loopback, 2w, 16c) |
 |---|---|---|---|---|
-| `hyper` | 2.39 GiB/s, p99 173 ms, 1.91c | 42.3k req/s, p99 1.27 ms, 3.69c | 7.36 GiB/s, p99 3.3 ms, 2.00c | **5.99 GiB/s**, p99 4.1 ms, 2.00c |
-| `hyper-multiring` | 2.27 GiB/s, p99 241 ms, 1.88c | 43.6k req/s, p99 1.47 ms, 3.77c | 7.46 GiB/s, p99 2.7 ms, 2.00c | 5.97 GiB/s, p99 3.3 ms, 2.00c |
-| `multiring-body` (steal, copy) | 2.20 GiB/s, p99 183 ms, 1.93c | 43.8k req/s, p99 1.41 ms, 3.75c | 7.37 GiB/s, p99 2.9 ms, 2.00c | 4.94 GiB/s, p99 4.5 ms, 2.00c |
-| `multiring-body` (`--worker-local`, copy) | 2.21 GiB/s, p99 144 ms, 1.92c | 48.5k req/s, p99 1.27 ms, 3.79c | 7.36 GiB/s, p99 2.5 ms, 2.00c | 5.54 GiB/s, p99 3.3 ms, 2.00c |
-| `multiring-direct` (steal, copy) | 6.76 GiB/s, p99 46.2 ms, 1.98c | 82.7k req/s, p99 595 µs, 3.97c | 6.19 GiB/s, p99 3.4 ms, 2.00c | 4.81 GiB/s, p99 4.2 ms, 2.00c |
-| `multiring-direct` (`--worker-local`, copy) | 6.58 GiB/s, p99 42.4 ms, 1.98c | **90.8k req/s**, p99 456 µs, 3.85c | 6.19 GiB/s, p99 2.9 ms, 2.00c | 4.86 GiB/s, p99 3.4 ms, 2.00c |
-| `multiring-direct` (`--worker-local`, zero-copy) | **11.50 GiB/s**, p99 26.0 ms, **1.24c** | — *(below 64 KiB ZC threshold)* | **11.52 GiB/s**, p99 1.6 ms, **1.45c** | 3.09 GiB/s, p99 5.4 ms, 2.00c |
+| `hyper` | 4.73 GiB/s, p99 85.8 ms, 1.98c | 42.0k req/s, p99 1.29 ms, 3.69c | 7.36 GiB/s, p99 3.3 ms, 2.00c | **5.99 GiB/s**, p99 4.1 ms, 2.00c |
+| `hyper-multiring` | 4.71 GiB/s, p99 128 ms, 1.98c | 43.2k req/s, p99 1.51 ms, 3.75c | 7.46 GiB/s, p99 2.7 ms, 2.00c | 5.97 GiB/s, p99 3.3 ms, 2.00c |
+| `multiring-body` (`--worker-local`, copy) | 3.81 GiB/s, p99 75.9 ms, 1.97c | 48.7k req/s, p99 1.27 ms, 3.78c | 7.36 GiB/s, p99 2.5 ms, 2.00c | 5.54 GiB/s, p99 3.3 ms, 2.00c |
+| `multiring-direct` (steal, copy) | 6.64 GiB/s, p99 47.6 ms, 1.98c | 83.1k req/s, p99 597 µs, 3.96c | 6.19 GiB/s, p99 3.4 ms, 2.00c | 4.81 GiB/s, p99 4.2 ms, 2.00c |
+| `multiring-direct` (`--worker-local`, copy) | 6.65 GiB/s, p99 44.2 ms, 1.97c | **91.4k req/s**, p99 **447 µs**, 3.81c | 6.19 GiB/s, p99 2.9 ms, 2.00c | 4.86 GiB/s, p99 3.4 ms, 2.00c |
+| `multiring-direct` (`--worker-local --sidecar`, copy) | 6.53 GiB/s, p99 44.3 ms, 1.97c | 86.3k req/s, p99 545 µs, 3.69c | — | — |
+| `multiring-direct` (`--worker-local`, zero-copy) | **11.51 GiB/s**, p99 **27.0 ms**, **1.28c** | — *(below 64 KiB ZC threshold)* | **11.52 GiB/s**, p99 1.6 ms, **1.45c** | 3.09 GiB/s, p99 5.4 ms, 2.00c |
+| `multiring-direct` (`--worker-local --sidecar`, zero-copy) | **11.51 GiB/s**, p99 27.1 ms, **1.26c** | — | — | — |
 
 Key attributions from the controlled pairs:
-- **Reactor seam under Hyper (`hyper` vs `hyper-multiring`):** near parity (`-5%` to `+3%`), confirming that swapping epoll for `io_uring` readiness poll under Hyper is not what drives the end-to-end gain.
-- **Worker-local placement (`steal` vs `--worker-local`):** `+10–11%` throughput and `-10%` to `-23%` p99 on 4 KiB S3 (`43.8k → 48.5k` body; `82.7k → 90.8k` direct), and consistently lower p99 across all workloads.
-- **`io_uring` storage + `DirectWrite` (`multiring-body` vs `multiring-direct`, copied):** `+2.98×` on 16 MiB S3 (`2.21 → 6.58 GiB/s`) and `+1.87×` on 4 KiB S3 (`48.5k → 90.8k req/s`). On pure in-memory copied sends (`--mode mem`), `MemDirectWriter` is `-16%` slower than `Body::from(Bytes)` due to `BufferPool` lock/vectored-send overhead without zero-copy.
-- **Zero-copy sends (`SEND_ZC`):** `+75%` throughput on 16 MiB S3 over 100G (`6.58 → 11.50 GiB/s`, saturating 100G) while cutting server process CPU by `37%` (`1.98c → 1.24c`). Over loopback, `--zero-copy always` is `-36%` slower (`4.86 → 3.09 GiB/s`), confirming `--zero-copy remote` as the right default.
+- **Reactor seam under Hyper (`hyper` vs `hyper-multiring`):** parity (`-0.4%` on 16 MiB S3, `+2.8%` on 4 KiB S3, `+1.4%` on 1 MiB mem), confirming that swapping epoll for `io_uring` readiness poll under Hyper is not what drives the end-to-end gain.
+- **Reactor seam under completion I/O (`multiring` vs `--sidecar`):** sidecar captures 95–99% of reactor mode's throughput; true reactor mode (`Builder::io_reactor`) adds **`+4.5–5.9%` throughput and `-13–18%` p99** on 4 KiB S3 GETs (`91.4k / 447 µs` vs `86.3k / 545 µs`) and cuts server CPU by **`10–25%`** at 100G 16 MiB GET line rate (`1.18c` vs `1.31c` at 2w; `1.44c` vs `1.91c` at 4w).
+- **Worker-local placement (`steal` vs `--worker-local`):** **`+10%` throughput and `-25%` p99** on 4 KiB S3 (`83.1k / 597 µs → 91.4k / 447 µs`).
+- **`io_uring` storage + `DirectWrite` (`hyper` / `multiring-body` vs `multiring-direct`, copied):** **`+41%`** on 16 MiB S3 over pooled `hyper` (`4.73 → 6.65 GiB/s`, p99 `-48%`) and **`+1.88×–2.18×`** on 4 KiB S3 (`48.7k` body / `42.0k` hyper → `91.4k req/s`). On pure in-memory copied sends (`--mode mem`), `MemDirectWriter` is `-16%` slower than `Body::from(Bytes)` due to `BufferPool` lock/vectored-send overhead without zero-copy.
+- **Zero-copy sends (`SEND_ZC`):** **`+73%` throughput** on 16 MiB S3 over 100G (`6.65 → 11.51 GiB/s`, saturating 100G) while **cutting server process CPU by `35%`** (`1.97c → 1.28c`) — roughly **`4×` more GiB/s per core** than pooled `tokio --direct`. Over loopback, `--zero-copy always` is `-36%` slower (`4.86 → 3.09 GiB/s`), confirming `--zero-copy remote` as the right default.
 
 Opting into `--polled` (`IOPOLL | SQPOLL` disk rings) removes device interrupts and adds ~10–25% on small objects, at the cost of one spinning kernel SQ thread per L3 domain.
 
@@ -138,24 +142,29 @@ Compare these pairs separately:
 | Question | Controlled pair |
 |---|---|
 | Reactor seam using ordinary Tokio sockets | `--stack hyper` / `--stack hyper-multiring`; same Hyper server, Router, store, workers and buffers |
-| Reactor seam under completion I/O | Same `multiring-body` or `multiring-direct` case, with / without `--sidecar` (rings beside Tokio's epoll driver; worker-local APIs only, no seam). Not yet in the tables above |
+| Reactor seam under completion I/O | Same `multiring-body` or `multiring-direct` case, with / without `--sidecar` (rings beside Tokio's epoll driver; worker-local APIs only, no seam) |
 | Worker-local placement | Same `multiring-body` or `multiring-direct` case, with / without `--worker-local` |
 | Zero-copy sends | Same multiring case, `--zero-copy never` / `--zero-copy remote` (or `always` for loopback) |
 | Application-specific fast paths | `multiring-body` / `multiring-direct`, explicitly a storage/body implementation comparison |
 
 The ablation defaults to stealing connections and copied sends. `--workers`,
-`--window`, `--zero-copy`, and `--worker-local` are explicit controls. Its
-`tokio-ureq` implementation remains a minimal HTTP example that buffers request
-bodies; it is not a controlled PUT comparison with the streaming servers.
+`--window`, `--write-window`, `--zero-copy`, `--worker-local`, and `--sidecar`
+are explicit controls. Its `tokio-ureq` implementation remains a minimal HTTP
+example that buffers request bodies; it is not a controlled PUT comparison with
+the streaming servers.
 
 For disk workloads, use `--mode s3 --root ...` with each stack. Baseline GETs
-now use bounded read-ahead (`--window`, default 4), recycle read buffers, and
-return stripe slices without coalescing them into another allocation. The
-Tokio io-uring backend still uses its `File` seek/read API, which serializes
-access within each file; multiring uses positioned reads. Both baselines now have bounded PUT write-behind and single-write small PUT
-paths as well. Network send paths and buffer ownership still differ; the
-baseline caches are per response, while multiring has a shared registered pool.
-These remaining implementation differences must be reported alongside results.
+use bounded read-ahead (`--window`, default 4), recycle buffers through
+store-wide pools (`256` chunk buffers + `256` inline buffers), and return stripe
+slices without coalescing them into another allocation. The Tokio io-uring
+backend still uses its `File` seek/read API, which serializes access within each
+file; multiring uses positioned reads. Both `multiring` and `tokio` preallocate
+large uploads with `fallocate` and support bounded PUT write-behind
+(`--write-window`, default 1, because concurrent writes to a newly preallocated
+XFS file contend on unwritten-extent conversion) plus single-write small PUT
+paths. Network send paths and fixed-buffer registration still differ between
+stacks; these remaining implementation differences must be reported alongside
+results.
 Cancelling an entire upload leaves temporary files for startup cleanup; normal
 error handling drains outstanding writes before unlinking temporary files.
 
