@@ -81,10 +81,10 @@ impl RunningServer {
                 None => MultiRing::sidecar(rings).await.unwrap(),
             };
             let backend = if tokio_store {
-                Backend::Tokio(TokioStore::open(&roots, 16 * 1024, 64 * 1024, false, 4).unwrap())
+                Backend::Tokio(TokioStore::open(&roots, 16 * 1024, 64 * 1024, false, 4, 2).unwrap())
             } else {
                 Backend::MultiRing(
-                    MultiRingStore::open(multiring.clone(), &roots, 16 * 1024, 2).unwrap(),
+                    MultiRingStore::open(multiring.clone(), &roots, 16 * 1024, 2, 2).unwrap(),
                 )
             };
             let app = router(backend);
@@ -113,7 +113,7 @@ impl RunningServer {
         let rt = builder.build().unwrap();
         let roots = roots.to_vec();
         rt.block_on(async move {
-            let store = TokioStore::open(&roots, 16 * 1024, 64 * 1024, direct, 4).unwrap();
+            let store = TokioStore::open(&roots, 16 * 1024, 64 * 1024, direct, 4, 2).unwrap();
             let app = router(Backend::Tokio(store));
             let listener = tokio::net::TcpListener::from_std(listener)
                 .unwrap()
@@ -136,7 +136,7 @@ impl RunningServer {
         let rt = builder.build().unwrap();
         let roots = roots.to_vec();
         rt.block_on(async move {
-            let store = TokioUringStore::open(&roots, 16 * 1024, 64 * 1024, 4).unwrap();
+            let store = TokioUringStore::open(&roots, 16 * 1024, 64 * 1024, 4, 2).unwrap();
             let app = router(Backend::TokioUring(store));
             let listener = tokio::net::TcpListener::from_std(listener)
                 .unwrap()
@@ -702,7 +702,7 @@ fn sigv4_and_aws_chunked_on_both_runtimes() {
     let auth_sc = auth.clone();
     let roots_clone = roots_sc.clone();
     rt_sc.block_on(async move {
-        let store = MultiRingStore::open(multiring.clone(), &roots_clone, 16 * 1024, 2).unwrap();
+        let store = MultiRingStore::open(multiring.clone(), &roots_clone, 16 * 1024, 2, 2).unwrap();
         let app = router_with_options(
             Backend::MultiRing(store),
             AppOptions {
@@ -738,7 +738,7 @@ fn sigv4_and_aws_chunked_on_both_runtimes() {
     let auth_tk = auth.clone();
     let roots_clone = roots_tk.clone();
     rt_tk.block_on(async move {
-        let store = TokioStore::open(&roots_clone, 16 * 1024, 64 * 1024, false, 4).unwrap();
+        let store = TokioStore::open(&roots_clone, 16 * 1024, 64 * 1024, false, 4, 2).unwrap();
         let app = router_with_options(
             Backend::Tokio(store),
             AppOptions {

@@ -42,7 +42,8 @@ pub struct MultiRingStore {
     roots: Vec<PathBuf>,
     drives: Vec<Arc<OwnedFd>>,
     geometry: Geometry,
-    window: usize,
+    read_window: usize,
+    write_window: usize,
     run: u64,
     next_upload: AtomicU64,
     commits: Box<[Mutex<()>]>,
@@ -110,10 +111,11 @@ impl MultiRingStore {
         multiring: MultiRing,
         roots: &[PathBuf],
         unit: usize,
-        window: usize,
+        read_window: usize,
+        write_window: usize,
     ) -> io::Result<Arc<Self>> {
         let invalid = |msg| io::Error::new(io::ErrorKind::InvalidInput, msg);
-        if window == 0 {
+        if read_window == 0 || write_window == 0 {
             return Err(invalid("window must be at least 1"));
         }
         let buffers = multiring
@@ -154,7 +156,8 @@ impl MultiRingStore {
             roots: roots.to_vec(),
             drives,
             geometry,
-            window,
+            read_window,
+            write_window,
             run: random()?,
             next_upload: AtomicU64::new(0),
             commits: (0..COMMIT_LOCKS).map(|_| Mutex::new(())).collect(),
@@ -806,8 +809,13 @@ impl MultiRingStore {
         }
     }
 
-    async fn acquire_window(&self, per_round: usize, rounds: u64) -> Vec<Vec<FixedBuf>> {
-        let wanted = rounds.min(self.window as u64) as usize;
+    async fn acquire_window(
+        &self,
+        per_round: usize,
+        rounds: u64,
+        limit: usize,
+    ) -> Vec<Vec<FixedBuf>> {
+        let wanted = rounds.min(limit as u64) as usize;
         let reserve = self.buffers.count() / 2;
         let mut window = vec![self.buffers.acquire_many(per_round).await];
         while window.len() < wanted && self.buffers.available() >= reserve + per_round {
@@ -1030,7 +1038,7 @@ impl MultiRingStore {
             Some(left) => (geometry.parts(left), left.div_ceil(round_len as u64)),
             None => (geometry.drives(), u64::MAX),
         };
-        let mut free = self.acquire_window(parts, rounds).await;
+        let mut free = self.acquire_window(parts, rounds, self.write_window).await;
         let mut writing = VecDeque::new();
         let mut hasher = expected_sha256.map(|_| Sha256::new());
 
@@ -1121,7 +1129,7 @@ impl MultiRingStore {
         let mut initial = self.buffers.acquire_many(parts + 1).await;
         let mut encoded = initial.pop().expect("requested parts + 1");
         let mut free = vec![initial];
-        let wanted = rounds.min(self.window as u64) as usize;
+        let wanted = rounds.min(self.write_window as u64) as usize;
         let reserve = self.buffers.count() / 2;
         while free.len() < wanted && self.buffers.available() >= reserve + parts {
             match self.buffers.try_acquire_many(parts) {
@@ -1351,7 +1359,7 @@ impl DirectWrite for MultiRingObjectWriter {
             let parts = self.stored.parts();
             let mut free = self
                 .store
-                .acquire_window(parts, rounds.end - rounds.start)
+                .acquire_window(parts, rounds.end - rounds.start, self.store.read_window)
                 .await;
             let mut reading = VecDeque::new();
             let mut unacknowledged: VecDeque<Reclaim> = VecDeque::new();

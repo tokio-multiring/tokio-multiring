@@ -20,7 +20,8 @@ usage: s3-axum --runtime multiring|multiring-sidecar|tokio|tokio-uring --root DI
                         tokio-uring (mainline Tokio io-uring fs + axum::serve/Hyper) [multiring]
   --root DIR            directory the buckets live in (repeatable for striping)
   --stripe-unit BYTES   stripe unit size, multiple of 4096      [131072]
-  --window N            GET read-ahead / PUT write-behind rounds [4]
+  --window N            GET read-ahead rounds                   [4]
+  --write-window N      PUT write-behind rounds                 [1]
   --listen ADDR         address to listen on                    [127.0.0.1:9000]
   --connections N       concurrent connections (multiring)      [1024]
   --buffers N           registered buffers (multiring)          [256]
@@ -51,6 +52,7 @@ struct Options {
     roots: Vec<PathBuf>,
     stripe_unit: usize,
     window: usize,
+    write_window: usize,
     zero_copy: ZeroCopy,
     small_pages: bool,
     listen: String,
@@ -76,6 +78,7 @@ impl Options {
             roots: Vec::new(),
             stripe_unit: 128 * 1024,
             window: 4,
+            write_window: 1,
             zero_copy: ZeroCopy::Remote,
             small_pages: false,
             listen: String::from("127.0.0.1:9000"),
@@ -122,6 +125,7 @@ impl Options {
                 }
                 "--stripe-unit" => opts.stripe_unit = number(&flag, args.next())?,
                 "--window" => opts.window = number(&flag, args.next())?,
+                "--write-window" => opts.write_window = number(&flag, args.next())?,
                 "--listen" => opts.listen = args.next().ok_or("--listen needs a value")?,
                 "--connections" => opts.connections = number(&flag, args.next())?,
                 "--buffers" => opts.buffers = number(&flag, args.next())?,
@@ -264,6 +268,7 @@ fn run(opts: Options) -> std::io::Result<()> {
                     &opts.roots,
                     opts.stripe_unit,
                     opts.window,
+                    opts.write_window,
                 )?;
                 let app = router_with_options(Backend::MultiRing(store), app_opts);
                 let http_cfg = HttpConfig {
@@ -309,6 +314,7 @@ fn run(opts: Options) -> std::io::Result<()> {
                     opts.buffer_size,
                     opts.direct,
                     opts.window,
+                    opts.write_window,
                 )?;
                 let app = router_with_options(Backend::Tokio(store), app_opts);
                 let listener = tokio::net::TcpListener::from_std(listener)?.tap_io(|stream| {
@@ -338,6 +344,7 @@ fn run(opts: Options) -> std::io::Result<()> {
                     opts.stripe_unit,
                     opts.buffer_size,
                     opts.window,
+                    opts.write_window,
                 )?;
                 let app = router_with_options(Backend::TokioUring(store), app_opts);
                 let listener = tokio::net::TcpListener::from_std(listener)?.tap_io(|stream| {

@@ -387,6 +387,7 @@ fn main() -> io::Result<()> {
     let mut direct_disk = false;
     let mut workers = None;
     let mut window = 4;
+    let mut write_window = 1;
     let mut zero_copy = ZeroCopy::Never;
     let mut worker_local = false;
     let mut sidecar = false;
@@ -402,6 +403,7 @@ fn main() -> io::Result<()> {
             "--direct" => direct_disk = true,
             "--workers" => workers = Some(args.next().unwrap().parse().unwrap()),
             "--window" => window = args.next().unwrap().parse().unwrap(),
+            "--write-window" => write_window = args.next().unwrap().parse().unwrap(),
             "--worker-local" => worker_local = true,
             "--sidecar" => sidecar = true,
             "--zero-copy" => {
@@ -423,8 +425,10 @@ fn main() -> io::Result<()> {
     if mode != "mem" && mode != "s3" {
         return Err(io::Error::other("--mode must be mem or s3"));
     }
-    if window == 0 {
-        return Err(io::Error::other("--window must be positive"));
+    if window == 0 || write_window == 0 {
+        return Err(io::Error::other(
+            "--window and --write-window must be positive",
+        ));
     }
     if !stack.starts_with("multiring-") && (worker_local || sidecar || zero_copy != ZeroCopy::Never)
     {
@@ -434,7 +438,7 @@ fn main() -> io::Result<()> {
     }
     let plan = build_plan(domains, workers)?;
     eprintln!(
-        "stack={stack} mode={mode} workers={} window={window} zero_copy={zero_copy:?} worker_local={worker_local} sidecar={sidecar}",
+        "stack={stack} mode={mode} workers={} window={window} write_window={write_window} zero_copy={zero_copy:?} worker_local={worker_local} sidecar={sidecar}",
         plan.worker_count()
     );
     let listener = TcpListener::bind(&listen)?;
@@ -456,7 +460,14 @@ fn main() -> io::Result<()> {
                         use_direct: false,
                     })
                 } else {
-                    let store = TokioStore::open(&roots, 128 * 1024, 1 << 20, direct_disk, window)?;
+                    let store = TokioStore::open(
+                        &roots,
+                        128 * 1024,
+                        1 << 20,
+                        direct_disk,
+                        window,
+                        write_window,
+                    )?;
                     s3_router(Backend::Tokio(store))
                 };
                 let listener = tokio::net::TcpListener::from_std(listener)?;
@@ -506,11 +517,23 @@ fn main() -> io::Result<()> {
                     })
                 } else if stack == "multiring-body" {
                     // `multiring-axum` (ureq-proto + io_uring sockets) driving `TokioStore`!
-                    let store = TokioStore::open(&roots, 128 * 1024, 1 << 20, direct_disk, window)?;
+                    let store = TokioStore::open(
+                        &roots,
+                        128 * 1024,
+                        1 << 20,
+                        direct_disk,
+                        window,
+                        write_window,
+                    )?;
                     s3_router(Backend::Tokio(store))
                 } else {
-                    let store =
-                        MultiRingStore::open(multiring.clone(), &roots, 128 * 1024, window)?;
+                    let store = MultiRingStore::open(
+                        multiring.clone(),
+                        &roots,
+                        128 * 1024,
+                        window,
+                        write_window,
+                    )?;
                     s3_router(Backend::MultiRing(store))
                 };
                 Server::new(

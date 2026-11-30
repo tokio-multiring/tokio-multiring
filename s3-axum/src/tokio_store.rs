@@ -89,7 +89,8 @@ pub struct TokioStore {
     roots: Vec<PathBuf>,
     geometry: Geometry,
     direct: bool,
-    window: usize,
+    read_window: usize,
+    write_window: usize,
     run: u64,
     next_upload: AtomicU64,
     commits: Box<[Mutex<()>]>,
@@ -151,10 +152,11 @@ impl TokioStore {
         unit: usize,
         chunk: usize,
         direct: bool,
-        window: usize,
+        read_window: usize,
+        write_window: usize,
     ) -> io::Result<Arc<Self>> {
         let invalid = |msg| io::Error::new(io::ErrorKind::InvalidInput, msg);
-        if window == 0 {
+        if read_window == 0 || write_window == 0 {
             return Err(invalid("window must be at least 1"));
         }
         let geometry = Geometry::new(roots.len(), unit, chunk).ok_or_else(|| {
@@ -184,7 +186,8 @@ impl TokioStore {
             roots: roots.to_vec(),
             geometry,
             direct,
-            window,
+            read_window,
+            write_window,
             run: random()?,
             next_upload: AtomicU64::new(0),
             commits: (0..COMMIT_LOCKS).map(|_| Mutex::new(())).collect(),
@@ -737,7 +740,7 @@ impl TokioStore {
             other => Some(other?),
         };
 
-        let mut writes = WriteBehind::new(self.window);
+        let mut writes = WriteBehind::new(self.write_window);
         let received: Result<(), StoreError> = async {
             let geometry = self.geometry;
             let round_len = geometry.round_len();
@@ -1052,7 +1055,7 @@ impl TokioStore {
         let cache = self.chunk_cache.clone();
         Body::from_stream(ReadAhead::new(
             geometry.rounds(&range),
-            self.window,
+            self.read_window,
             move |round| {
                 let plan = geometry.plan(round, &range);
                 let files = files.clone();
