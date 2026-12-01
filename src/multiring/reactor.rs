@@ -24,18 +24,14 @@ const WATCH_GEN_MASK: u64 = (1 << 18) - 1;
 /// Mask for the 48-bit monotonic id of a remote watch [`RegistrationToken`].
 const REMOTE_ID_MASK: u64 = (1 << 48) - 1;
 
-/// How many times in a row a worker that the runtime has look at its ring,
-/// while it still has tasks to run, only submits before it also takes
-/// completions in.
-///
-/// Completions wake tasks, and a busy worker that is handed more of them at
-/// every look never runs out. Tokio then leaves the tasks on its shared
-/// queue waiting, since a worker turns to that queue in earnest only when
-/// its own is empty. Measured with 2048 echo connections on 8 workers and
-/// stealing allowed, taking completions in at every look left one request
-/// in a hundred waiting 55 ms, and at every fourth, 4 ms. The bound is for
-/// a worker that never runs out by itself.
-const LOOKS_PER_REAP: u32 = 4;
+/// The most looks in a row at which a worker that still has tasks to run
+/// only submits, before it also takes completions in. See
+/// [`Seat::reaped`].
+const MAX_SUBMIT_ONLY_LOOKS: u32 = 3;
+
+/// How many tasks a worker has to have been handed by one taking in of
+/// completions for one look after it to only submit. See [`Seat::reaped`].
+const WOKEN_PER_SUBMIT_ONLY_LOOK: usize = 32;
 
 // Whether a worker is asleep in its ring.
 
@@ -121,8 +117,9 @@ pub(super) struct Seat {
     /// Set when something is left that a turn soon has to pick up. The
     /// worker does not go to sleep on that.
     revisit: Cell<bool>,
-    /// Looks at the ring since completions were last taken in.
-    looks: Cell<u32>,
+    /// Looks at the ring that are left to only submit before completions
+    /// are taken in again.
+    submit_only_looks: Cell<u32>,
     wake_pending: Cell<bool>,
     /// Stable storage kept alive until the wake read's final CQE.
     woken: Box<UnsafeCell<[u8; 8]>>,
@@ -135,7 +132,7 @@ impl Seat {
             remote_watches: RefCell::new(HashMap::new()),
             reports: RefCell::new(Vec::new()),
             revisit: Cell::new(false),
-            looks: Cell::new(0),
+            submit_only_looks: Cell::new(0),
             wake_pending: Cell::new(false),
             woken: Box::new(UnsafeCell::new([0; 8])),
         }
@@ -145,9 +142,33 @@ impl Seat {
         self.revisit.set(true);
     }
 
-    /// Notes that completions have just been taken in.
-    pub(super) fn reaped(&self) {
-        self.looks.set(0);
+    /// Notes that completions have just been taken in and woke `woken`
+    /// tasks, and decides from that how many looks only submit before the
+    /// next time.
+    ///
+    /// Completions wake tasks, and a busy worker that is handed more of them
+    /// at every look than it gets through before the next never runs out.
+    /// Tokio then leaves the tasks on its shared queue waiting, since a
+    /// worker turns to that queue in earnest only when its own is empty.
+    /// So the more tasks the completions woke, the longer the worker is left
+    /// to run them. Completions that woke few are not what keeps the worker
+    /// busy, and holding them back would only delay the I/O behind them.
+    ///
+    /// Measured on 8 workers. With 2048 echo connections and stealing
+    /// allowed, taking completions in at every look left one request in a
+    /// hundred waiting 54 ms, and this, 5 ms. With 4096 tasks sleeping 1 to
+    /// 3 ms, 64 echo connections got through 9k rounds a second with
+    /// three looks in four only submitting whatever was woken, and 15k with
+    /// this.
+    pub(super) fn reaped(&self, woken: usize) {
+        let looks = (woken / WOKEN_PER_SUBMIT_ONLY_LOOK).min(MAX_SUBMIT_ONLY_LOOKS as usize);
+        self.submit_only_looks.set(looks as u32);
+    }
+
+    /// How many tasks the reports that have not been passed on yet will wake,
+    /// at most.
+    pub(super) fn reports(&self) -> usize {
+        self.reports.borrow().len()
     }
 
     /// Passes on what the watches found. Runs foreign code, so the caller
@@ -567,14 +588,14 @@ impl Worker {
     }
 
     /// Has a worker that still has tasks to run pass on what they queued,
-    /// and every so often take completions in. See [`LOOKS_PER_REAP`].
+    /// and take completions in unless the last ones gave it enough to do.
+    /// See [`Seat::reaped`].
     fn look(&self) {
-        let looks = self.seat().looks.get() + 1;
-        if looks >= LOOKS_PER_REAP {
+        let Some(left) = self.seat().submit_only_looks.get().checked_sub(1) else {
             self.turn();
             return;
-        }
-        self.seat().looks.set(looks);
+        };
+        self.seat().submit_only_looks.set(left);
         self.take_remote();
         self.enter();
         self.kick_disk();

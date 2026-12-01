@@ -1022,9 +1022,6 @@ impl Worker {
     /// Takes the completions off the rings and acts on them. Returns whether
     /// any of them was for a future or for a file the runtime watches.
     fn reap(&self) -> bool {
-        if let Driver::Reactor(seat) = &self.driver {
-            seat.reaped();
-        }
         let mut wakers = self.wakers.take();
         let mut released = self.released.take();
         let mut deferred = self.deferred.take();
@@ -1065,6 +1062,9 @@ impl Worker {
         // A future only keeps its waker locked for a moment: come back soon.
         if !deferred.is_empty() {
             self.revisit();
+        }
+        if let Driver::Reactor(seat) = &self.driver {
+            seat.reaped(wakers.len() + seat.reports());
         }
         self.deferred.replace(deferred);
         self.completions.replace(completions);

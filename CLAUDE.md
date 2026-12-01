@@ -138,11 +138,17 @@ s3-axum/src/main.rs              CLI launching --runtime multiring|tokio|tokio-u
 - Rings are flushed from `Reactor::before_steal` (leaving
   `Builder::on_before_steal` free for callers), when a worker goes to sleep,
   and when the runtime has a busy worker look at its ring (`ParkMode::Poll`,
-  every 61 tasks by default). A busy worker submits at
-  every look but takes completions in only at every fourth
-  (`LOOKS_PER_REAP`): handing it more tasks at every look keeps its queue
-  from ever emptying, and tokio then starves its shared queue. That cost a
-  55 ms 99th percentile at 2048 connections with stealing, against 4 ms.
+  every 61 tasks by default). A busy worker submits at every look, and
+  takes completions in at a look unless the last ones it took in woke many
+  tasks: one look is skipped for every 32 tasks woken, three at most
+  (`Seat::reaped`). Handing a worker more tasks at every look than it gets
+  through keeps its queue from ever emptying, and tokio then starves its
+  shared queue: a 54 ms 99th percentile at 2048 connections with stealing,
+  against 5 ms. Skipping looks whatever the completions woke was measured
+  too: it halves the socket I/O that gets through beside thousands of
+  short timers. Neither the operations in flight nor the files watched
+  work as the measure: both read low on a saturated worker and high on
+  one that holds idle connections.
 - Rings are `SINGLE_ISSUER | COOP_TASKRUN | TASKRUN_FLAG`, created disabled
   when the runtime is built and enabled by the worker's thread as it
   starts. `DEFER_TASKRUN` was measured against it (2026-11-20, echo on
