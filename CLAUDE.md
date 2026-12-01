@@ -144,9 +144,14 @@ s3-axum/src/main.rs              CLI launching --runtime multiring|tokio|tokio-u
   (`Seat::reaped`). Handing a worker more tasks at every look than it gets
   through keeps its queue from ever emptying, and tokio then starves its
   shared queue: a 54 ms 99th percentile at 2048 connections with stealing,
-  against 5 ms. Skipping looks whatever the completions woke was measured
-  too: it halves the socket I/O that gets through beside thousands of
-  short timers. Neither the operations in flight nor the files watched
+  against 5 ms. Between full maintenance looks, tokio calls
+  `Reactor::poll_completions` on the self-tuned `global_queue_interval`
+  cadence (~200 µs target) so slow tasks (such as thousands of contended
+  timers) do not hold ready socket completions for an entire 61-task window;
+  when throttling is not active, `Worker::poll_completions` checks the ring
+  in userspace and reaps ready completions without breaking SQE batching,
+  accumulating woken counts across the window so completion floods still
+  trip throttling. Neither the operations in flight nor the files watched
   work as the measure: both read low on a saturated worker and high on
   one that holds idle connections.
 - Rings are `SINGLE_ISSUER | COOP_TASKRUN | TASKRUN_FLAG`, created disabled

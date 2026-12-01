@@ -120,6 +120,12 @@ pub(super) struct Seat {
     /// Looks at the ring that are left to only submit before completions
     /// are taken in again.
     submit_only_looks: Cell<u32>,
+    /// Suppresses intermediate `poll_completions` checks while completions are
+    /// throttled, including through the final window after `submit_only_looks`
+    /// reaches zero until the next full maintenance look reaps.
+    fast_reap_paused: Cell<bool>,
+    /// Tasks woken by completions since the last full maintenance look.
+    window_woken: Cell<usize>,
     wake_pending: Cell<bool>,
     /// Stable storage kept alive until the wake read's final CQE.
     woken: Box<UnsafeCell<[u8; 8]>>,
@@ -133,6 +139,8 @@ impl Seat {
             reports: RefCell::new(Vec::new()),
             revisit: Cell::new(false),
             submit_only_looks: Cell::new(0),
+            fast_reap_paused: Cell::new(false),
+            window_woken: Cell::new(0),
             wake_pending: Cell::new(false),
             woken: Box::new(UnsafeCell::new([0; 8])),
         }
@@ -154,15 +162,28 @@ impl Seat {
     /// to run them. Completions that woke few are not what keeps the worker
     /// busy, and holding them back would only delay the I/O behind them.
     ///
-    /// Measured on 8 workers. With 2048 echo connections and stealing
-    /// allowed, taking completions in at every look left one request in a
-    /// hundred waiting 54 ms, and this, 5 ms. With 4096 tasks sleeping 1 to
-    /// 3 ms, 64 echo connections got through 9k rounds a second with
-    /// three looks in four only submitting whatever was woken, and 15k with
-    /// this.
+    /// Intermediate [`Worker::poll_completions`] checks between full
+    /// maintenance looks accumulate into `window_woken` so slicing a heavy
+    /// completion stream into smaller reaps still trips throttling once a
+    /// window has woken `2 * WOKEN_PER_SUBMIT_ONLY_LOOK` tasks.
     pub(super) fn reaped(&self, woken: usize) {
-        let looks = (woken / WOKEN_PER_SUBMIT_ONLY_LOOK).min(MAX_SUBMIT_ONLY_LOOKS as usize);
-        self.submit_only_looks.set(looks as u32);
+        let total = self.window_woken.get().saturating_add(woken);
+        if woken >= WOKEN_PER_SUBMIT_ONLY_LOOK || total >= 2 * WOKEN_PER_SUBMIT_ONLY_LOOK {
+            let looks = (total / WOKEN_PER_SUBMIT_ONLY_LOOK).min(MAX_SUBMIT_ONLY_LOOKS as usize);
+            self.submit_only_looks.set(looks as u32);
+            self.fast_reap_paused.set(true);
+            self.window_woken.set(0);
+        } else {
+            self.window_woken.set(total);
+        }
+    }
+
+    /// Resets completion-throttling state when the worker's local queue has
+    /// emptied (before stealing or parking).
+    fn reset_throttle(&self) {
+        self.submit_only_looks.set(0);
+        self.fast_reap_paused.set(false);
+        self.window_woken.set(0);
     }
 
     /// How many tasks the reports that have not been passed on yet will wake,
@@ -362,7 +383,15 @@ impl Reactor for Inner {
     fn before_steal(&self, worker: usize) {
         if let Some(local) = self.local() {
             debug_assert_eq!(local.index, worker);
+            local.seat().reset_throttle();
             local.turn();
+        }
+    }
+
+    fn poll_completions(&self, worker: usize) {
+        if let Some(local) = self.local() {
+            debug_assert_eq!(local.index, worker);
+            local.poll_completions();
         }
     }
 
@@ -587,15 +616,63 @@ impl Worker {
         }
     }
 
+    /// Reaps ready completions on a busy worker between full maintenance
+    /// looks, without submitting pending SQEs or touching remote queues when
+    /// nothing is ready or completion throttling is active.
+    fn poll_completions(&self) {
+        if self.seat().fast_reap_paused.get() {
+            return;
+        }
+        let (cq_nonempty, sq_empty, kernel_ready) = {
+            let ring = self.ring.borrow();
+            // SAFETY: the ring is only accessed from this thread, and no
+            // other handle to it is alive here.
+            let sq = unsafe { ring.submission_shared() };
+            let cq = unsafe { ring.completion_shared() };
+            (
+                !cq.is_empty(),
+                sq.is_empty(),
+                sq.taskrun() || sq.cq_overflow(),
+            )
+        };
+        let disk_ready = self.disk.as_ref().is_some_and(|disk| {
+            let disk = disk.borrow();
+            // SAFETY: as above. The kernel thread only reads the submission
+            // queue and writes the completion queue.
+            !unsafe { disk.completion_shared() }.is_empty()
+                || unsafe { disk.submission_shared() }.cq_overflow()
+        });
+        if !cq_nonempty && !kernel_ready && !disk_ready {
+            return;
+        }
+        // Only enter when the submission queue is empty so active direct
+        // io_uring traffic keeps its full maintenance-window SQE batches.
+        if sq_empty && kernel_ready {
+            self.enter();
+        }
+        if disk_ready {
+            self.kick_disk();
+        }
+        self.reap();
+        // Flush any re-arm SQE that `reap` itself queued (such as a multishot
+        // poll or wake read) when we were not batching user submissions.
+        if sq_empty {
+            self.enter();
+        }
+    }
+
     /// Has a worker that still has tasks to run pass on what they queued,
     /// and take completions in unless the last ones gave it enough to do.
     /// See [`Seat::reaped`].
     fn look(&self) {
-        let Some(left) = self.seat().submit_only_looks.get().checked_sub(1) else {
+        let seat = self.seat();
+        let Some(left) = seat.submit_only_looks.get().checked_sub(1) else {
+            seat.fast_reap_paused.set(false);
             self.turn();
+            seat.window_woken.set(0);
             return;
         };
-        self.seat().submit_only_looks.set(left);
+        seat.submit_only_looks.set(left);
         self.take_remote();
         self.enter();
         self.kick_disk();
@@ -609,6 +686,7 @@ impl Worker {
             ParkMode::Poll => return self.look(),
             ParkMode::Park(limit) => limit,
         };
+        self.seat().reset_throttle();
         // Tasks that this woke have to run before the worker may sleep.
         let delivered = self.turn();
         if delivered || self.seat().revisit.take() {

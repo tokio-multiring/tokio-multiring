@@ -356,3 +356,72 @@ fn sockets_fail_once_the_runtime_is_gone() {
         assert!(read.await.expect("the stream waits forever").is_err());
     });
 }
+
+/// A worker kept busy by non-I/O tasks still notices socket readiness before
+/// waiting a full `event_interval`.
+#[test]
+fn busy_worker_reaps_socket_before_event_interval() {
+    use std::io::Write as _;
+    use std::sync::atomic::AtomicBool;
+
+    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    builder
+        .worker_threads(1)
+        .event_interval(10_000)
+        .global_queue_interval(4)
+        .enable_time();
+    let _multiring = MultiRing::install(&mut builder, Config::default());
+    let runtime = builder.build().unwrap();
+
+    runtime.block_on(async {
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let listener = TcpListener::bind(loopback()).await.unwrap();
+            let address = listener.local_addr().unwrap();
+
+            let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+            let peer = std::thread::spawn(move || {
+                let mut stream = std::net::TcpStream::connect(address).unwrap();
+                ready_rx.recv().unwrap();
+                stream.write_all(b"ping").unwrap();
+            });
+
+            let (mut accepted, _) = listener.accept().await.unwrap();
+            let done = Arc::new(AtomicBool::new(false));
+            let done_reader = done.clone();
+            let reader = tokio::spawn(async move {
+                let mut buf = [0u8; 4];
+                accepted.read_exact(&mut buf).await.unwrap();
+                assert_eq!(&buf, b"ping");
+                done_reader.store(true, Ordering::Release);
+            });
+
+            // Let `reader` poll once and arm its watch before saturating the worker.
+            tokio::task::yield_now().await;
+            ready_tx.send(()).unwrap();
+
+            // Keep the single worker continuously busy so neither `before_steal`
+            // nor `event_interval` (10_000) runs; `poll_completions` must reap
+            // the socket readiness well before 10_000 yields.
+            let mut yields = 0u32;
+            while !done.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_micros(200));
+                tokio::task::yield_now().await;
+                yields += 1;
+                assert!(
+                    yields < 2_000,
+                    "socket readiness waited for event_interval instead of poll_completions"
+                );
+            }
+
+            reader.await.unwrap();
+            peer.join().unwrap();
+            let _ = done_tx.send(());
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), done_rx)
+            .await
+            .expect("busy worker never delivered socket readiness")
+            .unwrap();
+    });
+}

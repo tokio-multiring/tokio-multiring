@@ -541,7 +541,7 @@ checksum = "0bf256ce5efdfa370213c1dabab5935a12e49f2c58d15e9eac2870d3b4f27263"
 [[package]]
 name = "tokio"
 version = "1.54.1"
-source = "git+https://github.com/tokio-multiring/tokio?branch=io-reactor-wl#b3b14beaacee77ac03397302d3b798f858f8ab71"
+source = "git+https://github.com/tokio-multiring/tokio?branch=io-reactor-wl#d509c4e8521b0c8e7684030ed2ba44f767b8337c"
 dependencies = [
  "bytes",
  "io-uring",
