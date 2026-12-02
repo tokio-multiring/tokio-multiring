@@ -507,14 +507,30 @@ impl MultiRingStore {
                         return (Ok(()), buf);
                     };
                     buf.clear();
-                    let offset = read.offset + if part == 0 { HEADER as u64 } else { 0 };
+                    let base_offset = read.offset + if part == 0 { HEADER as u64 } else { 0 };
                     let file = &stored.files[part];
-                    let (got, buf) = self.read_at(file, buf, offset, read.limit).await;
-                    let got = got.and_then(|got| match got >= read.needed {
-                        true => Ok(()),
-                        false => Err(io::ErrorKind::UnexpectedEof.into()),
-                    });
-                    (got, buf)
+                    let mut current = buf;
+                    let mut got = Ok(());
+                    while current.len() < read.needed {
+                        let done = current.len();
+                        let remaining = read.limit - done;
+                        let (n, returned) = self
+                            .read_at(file, current, base_offset + done as u64, remaining)
+                            .await;
+                        current = returned;
+                        match n {
+                            Ok(0) => {
+                                got = Err(io::ErrorKind::UnexpectedEof.into());
+                                break;
+                            }
+                            Ok(_) => {}
+                            Err(error) => {
+                                got = Err(error);
+                                break;
+                            }
+                        }
+                    }
+                    (got, current)
                 }
             })
             .collect();
@@ -1375,7 +1391,12 @@ impl DirectWrite for MultiRingObjectWriter {
 
                 let Some(oldest) = reading.pop_front() else {
                     let Some(oldest) = unacknowledged.pop_front() else {
-                        debug_assert!(rounds.is_empty());
+                        if !rounds.is_empty() {
+                            return Err(io::Error::new(
+                                io::ErrorKind::BrokenPipe,
+                                "zero-copy buffers were not reclaimed",
+                            ));
+                        }
                         return Ok(());
                     };
                     let bufs = oldest.await.bufs;

@@ -77,6 +77,19 @@ pub(crate) fn verify_request(
         .and_then(|v| v.to_str().ok())
         .ok_or(ApiError::ACCESS_DENIED)?;
 
+    if !valid_amz_date(amz_date) || &amz_date[..8] != parsed.date {
+        return Err(ApiError::ACCESS_DENIED);
+    }
+
+    let has_host = parsed.signed_headers.contains(&"host");
+    let has_date = parsed.signed_headers.contains(&"x-amz-date");
+    let has_payload_header = headers.contains_key("x-amz-content-sha256");
+    let signed_payload_header =
+        !has_payload_header || parsed.signed_headers.contains(&"x-amz-content-sha256");
+    if !has_host || !has_date || !signed_payload_header {
+        return Err(ApiError::ACCESS_DENIED);
+    }
+
     let payload_header = headers
         .get("x-amz-content-sha256")
         .and_then(|v| v.to_str().ok())
@@ -142,16 +155,14 @@ pub(crate) fn verify_request(
             }))
         }
         hex_digest => {
+            if is_aws_chunked_encoding {
+                // Do not silently drop SHA-256 verification when an unverified
+                // `aws-chunked` Content-Encoding accompanies a hex digest.
+                return Err(ApiError::BAD_REQUEST);
+            }
             let bytes = hex::decode(hex_digest).map_err(|_| ApiError::BAD_REQUEST)?;
             let digest: [u8; 32] = bytes.try_into().map_err(|_| ApiError::BAD_REQUEST)?;
-            if is_aws_chunked_encoding {
-                Ok(PayloadMode::AwsChunked(AwsChunkedSpec {
-                    decoded_len,
-                    signing: None,
-                }))
-            } else {
-                Ok(PayloadMode::ExpectedSha256(digest))
-            }
+            Ok(PayloadMode::ExpectedSha256(digest))
         }
     }
 }
@@ -181,6 +192,15 @@ pub(crate) fn detect_unauthenticated_mode(headers: &HeaderMap) -> PayloadMode {
     } else {
         PayloadMode::Plain
     }
+}
+
+fn valid_amz_date(date: &str) -> bool {
+    let b = date.as_bytes();
+    b.len() == 16
+        && b[8] == b'T'
+        && b[15] == b'Z'
+        && b[..8].iter().all(u8::is_ascii_digit)
+        && b[9..15].iter().all(u8::is_ascii_digit)
 }
 
 struct ParsedAuth<'a> {
@@ -720,5 +740,108 @@ mod tests {
         }
         dec.finish().unwrap();
         assert_eq!(out, b"hello world");
+    }
+
+    #[test]
+    fn hex_digest_with_aws_chunked_is_rejected() {
+        let auth = AuthConfig {
+            access_key: "testkey".into(),
+            secret_key: "testsecret".into(),
+        };
+        let amz_date = "20261122T040000Z";
+        let uri: Uri = "/bucket/obj".parse().unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert("host", HeaderValue::from_static("localhost:9000"));
+        headers.insert("x-amz-date", HeaderValue::from_static(amz_date));
+        headers.insert(
+            "x-amz-content-sha256",
+            HeaderValue::from_static(EMPTY_SHA256),
+        );
+        let (auth_val, _, _) = sign_request(
+            &auth,
+            &Method::PUT,
+            &uri,
+            &headers,
+            amz_date,
+            "us-east-1",
+            EMPTY_SHA256,
+        );
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&auth_val).unwrap(),
+        );
+        // Inject an unsigned `Content-Encoding: aws-chunked` header alongside
+        // a valid hex SHA-256 signature: must be rejected, not downgraded.
+        headers.insert(
+            header::CONTENT_ENCODING,
+            HeaderValue::from_static("aws-chunked"),
+        );
+        let err = verify_request(&auth, &Method::PUT, &uri, &headers).unwrap_err();
+        assert_eq!(err.status, http::StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn mismatched_amz_date_and_scope_date_is_rejected() {
+        let auth = AuthConfig {
+            access_key: "testkey".into(),
+            secret_key: "testsecret".into(),
+        };
+        let uri: Uri = "/bucket/obj".parse().unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert("host", HeaderValue::from_static("localhost:9000"));
+        headers.insert("x-amz-date", HeaderValue::from_static("20261123T040000Z"));
+        headers.insert(
+            "x-amz-content-sha256",
+            HeaderValue::from_static(EMPTY_SHA256),
+        );
+        let (auth_val, _, _) = sign_request(
+            &auth,
+            &Method::GET,
+            &uri,
+            &headers,
+            "20261122T040000Z",
+            "us-east-1",
+            EMPTY_SHA256,
+        );
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&auth_val).unwrap(),
+        );
+        assert!(verify_request(&auth, &Method::GET, &uri, &headers).is_err());
+    }
+
+    #[test]
+    fn missing_mandatory_signed_headers_is_rejected() {
+        let auth = AuthConfig {
+            access_key: "testkey".into(),
+            secret_key: "testsecret".into(),
+        };
+        let amz_date = "20261122T040000Z";
+        let uri: Uri = "/bucket/obj".parse().unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert("host", HeaderValue::from_static("localhost:9000"));
+        headers.insert("x-amz-date", HeaderValue::from_static(amz_date));
+        headers.insert(
+            "x-amz-content-sha256",
+            HeaderValue::from_static(EMPTY_SHA256),
+        );
+        // Sign only `host`, omitting `x-amz-date` and `x-amz-content-sha256`.
+        let canon = canonical_request(&Method::GET, &uri, &headers, &["host"], EMPTY_SHA256);
+        let scope = "20261122/us-east-1/s3/aws4_request";
+        let sts = format!(
+            "AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{}",
+            sha256_hex(canon.as_bytes())
+        );
+        let key = derive_signing_key(&auth.secret_key, "20261122", "us-east-1", "s3");
+        let sig = hmac_sha256_hex(&key, sts.as_bytes());
+        let auth_val = format!(
+            "AWS4-HMAC-SHA256 Credential={}/{scope}, SignedHeaders=host, Signature={sig}",
+            auth.access_key
+        );
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&auth_val).unwrap(),
+        );
+        assert!(verify_request(&auth, &Method::GET, &uri, &headers).is_err());
     }
 }
