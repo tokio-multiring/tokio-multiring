@@ -278,7 +278,7 @@ fn run(opts: Options) -> std::io::Result<()> {
                     idle_timeout: opts.idle_timeout,
                     ..HttpConfig::default()
                 };
-                Server::new(multiring, http_cfg)?.listen(listener, app);
+                Server::new(multiring, http_cfg)?.listen(listener, app)?;
                 log::info!(
                     "s3-axum [{}] serving {roots_display:?} on http://{address} \
                      ({workers} workers in {domains} domains, {}, {})",

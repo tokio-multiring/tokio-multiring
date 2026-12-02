@@ -545,7 +545,7 @@ fn main() -> io::Result<()> {
                         ..HttpConfig::default()
                     },
                 )?
-                .listen(listener, app);
+                .listen(listener, app)?;
                 eprintln!("BENCH_READY");
                 std::future::pending().await
             })

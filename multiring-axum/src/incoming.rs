@@ -394,26 +394,60 @@ impl MultiRingDirectBody {
     /// Receives directly from the socket into `segments` of `bufs` (bypassing
     /// the head buffer) for a length-delimited body with no buffered bytes.
     ///
-    /// Caller must ensure `self.remaining() >= Some(total_segment_bytes)` and
-    /// `!self.has_pending()`.
+    /// Returns [`io::ErrorKind::InvalidInput`] without touching the socket if
+    /// buffered head bytes are still pending, the body is chunked, or the total
+    /// segment length exceeds [`Self::remaining`].
     pub async fn recv_vectored(
         &mut self,
         bufs: Vec<FixedBuf>,
         segments: &[Segment],
     ) -> (Result<usize, BodyError>, Vec<FixedBuf>) {
+        let expected: usize = segments.iter().map(|s| s.len).sum();
+        {
+            let active = self.active();
+            if active.io_error {
+                return (
+                    Err(BodyError::Io(io::Error::other(
+                        "an earlier body read was interrupted",
+                    ))),
+                    bufs,
+                );
+            }
+            if !active.conn.pending().is_empty() {
+                return (
+                    Err(BodyError::Io(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "cannot recv_vectored while head buffer has pending bytes",
+                    ))),
+                    bufs,
+                );
+            }
+            match active.body.remaining() {
+                Some(remaining) if expected as u64 <= remaining => {}
+                Some(_) => {
+                    return (
+                        Err(BodyError::Io(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "recv_vectored exceeds remaining Content-Length",
+                        ))),
+                        bufs,
+                    );
+                }
+                None => {
+                    return (
+                        Err(BodyError::Io(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "recv_vectored requires a length-delimited request body",
+                        ))),
+                        bufs,
+                    );
+                }
+            }
+        }
         if let Err(err) = self.slot.accept_continue().await {
             return (Err(err), bufs);
         }
-        let expected: usize = segments.iter().map(|s| s.len).sum();
         let active = self.active_mut();
-        if active.io_error {
-            return (
-                Err(BodyError::Io(io::Error::other(
-                    "an earlier body read was interrupted",
-                ))),
-                bufs,
-            );
-        }
         // A cancelled receive may have consumed bytes without returning their
         // count. Poison until both transport and framing have been accounted.
         active.io_error = true;
@@ -501,7 +535,10 @@ impl Loan {
         // nobody accounted for. The connection counts as broken until the
         // read has come back.
         active.io_error = true;
-        let mut buf = BytesMut::zeroed(STREAM_CHUNK);
+        let cap = active.body.remaining().map_or(STREAM_CHUNK, |rem| {
+            rem.min(STREAM_CHUNK as u64).max(1) as usize
+        });
+        let mut buf = BytesMut::zeroed(cap);
         match read_body_into(&mut active.conn, &mut active.body, &mut buf).await {
             Ok(read) => {
                 active.io_error = false;
@@ -580,7 +617,8 @@ impl http_body::Body for MultiRingIncoming {
                             return Poll::Ready(None);
                         }
                         if !active.conn.pending().is_empty() {
-                            let mut buf = BytesMut::zeroed(STREAM_CHUNK);
+                            let cap = active.conn.pending().len().min(STREAM_CHUNK);
+                            let mut buf = BytesMut::zeroed(cap);
                             match body.read(active.conn.pending(), &mut buf) {
                                 Ok((used, produced)) => {
                                     active.conn.consume(used);

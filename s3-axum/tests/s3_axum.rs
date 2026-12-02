@@ -99,7 +99,7 @@ impl RunningServer {
                 },
             )
             .unwrap();
-            server.listen(listener, app);
+            server.listen(listener, app).unwrap();
         });
         Self { addr, _rt: rt }
     }
@@ -721,7 +721,8 @@ fn sigv4_and_aws_chunked_on_both_runtimes() {
             },
         )
         .unwrap()
-        .listen(listener, app);
+        .listen(listener, app)
+        .unwrap();
     });
     run_sigv4_suite(addr, &auth);
     drop(rt_sc);

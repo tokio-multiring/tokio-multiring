@@ -59,7 +59,7 @@ impl Harness {
                 },
             )
             .unwrap();
-            server.listen(listener, router);
+            server.listen(listener, router).unwrap();
         });
         Self { addr, _rt: rt }
     }
@@ -528,7 +528,7 @@ fn idle_timeout_closes_quiet_connection() {
             },
         )
         .unwrap();
-        server.listen(listener, router);
+        server.listen(listener, router).unwrap();
     });
 
     let mut s = TcpStream::connect(addr).unwrap();
@@ -1414,4 +1414,131 @@ fn unsendable_response_becomes_a_server_error() {
     let (status, head, _) = read_response(&mut s);
     assert_eq!(status, 500);
     assert!(head.to_ascii_lowercase().contains("connection: close"));
+}
+
+/// `Server::listen` puts a non-blocking listener into blocking mode so
+/// `io_uring` accept does not spin on `WouldBlock`.
+#[test]
+fn nonblocking_listener_is_accepted_cleanly() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    builder.worker_threads(2).enable_time();
+    let multiring = MultiRing::install(&mut builder, tokio_multiring::Config::default());
+    let rt = builder.build().unwrap();
+    rt.block_on(async {
+        let router = Router::new().route("/ping", get(|| async { "pong" }));
+        let server = Server::new(multiring, Config::default()).unwrap();
+        server.listen(listener, router).unwrap();
+    });
+
+    let mut s = TcpStream::connect(addr).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    s.write_all(b"GET /ping HTTP/1.1\r\nhost: test\r\n\r\n")
+        .unwrap();
+    let (status, _, body) = read_response(&mut s);
+    assert_eq!(status, 200);
+    assert_eq!(body, b"pong");
+}
+
+/// `MultiRingDirectBody::recv_vectored` validates framing preconditions before
+/// issuing a socket receive, so an oversized or chunked read returns
+/// `InvalidInput` without corrupting the connection or panicking.
+#[test]
+fn direct_body_recv_vectored_validates_preconditions() {
+    let pool = BufferPool::new(4096, 4).unwrap();
+    let pool_handler = pool.clone();
+    let router = Router::new().route(
+        "/check",
+        put(move |body: DirectBody| {
+            let pool = pool_handler.clone();
+            async move {
+                let DirectBody::Direct(mut direct) = body else {
+                    panic!("expected DirectBody::Direct");
+                };
+                // First drain any bytes buffered in the head buffer.
+                if direct.has_pending() {
+                    let mut tmp = [0u8; 64];
+                    let _ = direct.read_into(&mut tmp).await.unwrap();
+                }
+                let rem = direct.remaining().unwrap_or(0) as usize;
+                let buf = pool.acquire().await;
+                // Ask for more bytes than remain (or chunked): must fail
+                // immediately with InvalidInput without touching the socket.
+                let (res, mut bufs) = direct
+                    .recv_vectored(
+                        vec![buf],
+                        &[tokio_multiring::Segment {
+                            buf: 0,
+                            start: 0,
+                            len: rem + 1,
+                        }],
+                    )
+                    .await;
+                let err = res.expect_err("oversized recv_vectored must fail");
+                assert!(
+                    matches!(err, multiring_axum::BodyError::Io(ref e) if e.kind() == std::io::ErrorKind::InvalidInput),
+                    "unexpected error: {err:?}"
+                );
+                // Connection is still unpoisoned: normal read succeeds.
+                if rem > 0 {
+                    let (res, returned) = direct
+                        .recv_vectored(
+                            bufs,
+                            &[tokio_multiring::Segment {
+                                buf: 0,
+                                start: 0,
+                                len: rem,
+                            }],
+                        )
+                        .await;
+                    assert_eq!(res.unwrap(), rem);
+                    bufs = returned;
+                }
+                drop(bufs);
+                StatusCode::OK
+            }
+        }),
+    );
+
+    let h = Harness::start(router, ZeroCopy::Never, Some(pool));
+    let mut s = h.connect();
+    // Send headers alone first, then body after brief pause so `has_pending` is false.
+    s.write_all(b"PUT /check HTTP/1.1\r\nhost: test\r\ncontent-length: 5\r\n\r\n")
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    s.write_all(b"hello").unwrap();
+    let (status, _, _) = read_response(&mut s);
+    assert_eq!(status, 200);
+}
+
+/// Returning `204 No Content` with the request body attached on an
+/// `Expect: 100-continue` request must drop the body before checking
+/// `before_response`, so no `100 Continue` is sent and `connection: close` is
+/// emitted.
+#[test]
+fn no_content_with_attached_request_body_does_not_send_100_continue() {
+    let router = Router::new().route(
+        "/reject",
+        put(|req: axum::extract::Request| async move {
+            Response::builder()
+                .status(StatusCode::NO_CONTENT)
+                .body(req.into_body())
+                .unwrap()
+        }),
+    );
+    let h = Harness::start(router, ZeroCopy::Never, None);
+    let mut s = h.connect();
+    s.write_all(
+        b"PUT /reject HTTP/1.1\r\nhost: test\r\nexpect: 100-continue\r\ncontent-length: 100000\r\n\r\n",
+    )
+    .unwrap();
+    let head = read_head(&mut s);
+    assert!(head.starts_with("HTTP/1.1 204"), "unexpected head: {head}");
+    assert!(
+        head.to_ascii_lowercase().contains("connection: close"),
+        "expected connection: close: {head}"
+    );
 }

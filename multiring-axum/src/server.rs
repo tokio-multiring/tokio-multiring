@@ -128,10 +128,12 @@ impl Server {
     /// Starts accepting connections from `listener` on every worker of the
     /// current multi-threaded runtime, driving `service` for every request.
     ///
+    /// Puts `listener` into blocking mode as `io_uring` accept requires.
+    ///
     /// # Panics
     ///
     /// Panics if called outside a multi-threaded Tokio runtime.
-    pub fn listen<S>(&self, listener: TcpListener, service: S)
+    pub fn listen<S>(&self, listener: TcpListener, service: S) -> io::Result<()>
     where
         S: Service<Request<Body>, Response = Response<Body>, Error = Infallible>
             + Clone
@@ -139,6 +141,7 @@ impl Server {
             + 'static,
         S::Future: Send,
     {
+        listener.set_nonblocking(false)?;
         let listener = Arc::new(OwnedFd::from(listener));
         let shared = self.shared.clone();
         tokio::task::run_on_each_worker(|_| {
@@ -149,6 +152,7 @@ impl Server {
                 tokio::task::spawn_worker_local(accept_loop(shared, listener, service));
             }
         });
+        Ok(())
     }
 }
 
@@ -173,6 +177,7 @@ where
                 return log::error!("cannot accept on listener: {error}");
             }
             Err(error) => {
+                drop(slot);
                 log::warn!("accept failed: {error}");
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 continue;
@@ -386,7 +391,12 @@ where
     let req = Request::from_parts(parts, body);
 
     let Ok(()) = poll_fn(|cx| service.poll_ready(cx)).await;
-    let Ok(response) = service.call(req).await;
+    let Ok(mut response) = service.call(req).await;
+    // Strip any attached body on `204 No Content` *before* `before_response`
+    // inspects `readers.count`, so a handler that forwarded `req.into_body()`
+    // into a 204 response does not trigger a spurious `100 Continue` or omit
+    // `Connection: close`.
+    strip_no_content_body(&mut response);
     let force_close = match slot.before_response(DISCARD_LIMIT).await {
         Ok(close) => close || client_wants_close,
         Err(error) => {
@@ -433,23 +443,26 @@ where
     }
 }
 
+/// A 204 has no content and says nothing about any. A handler that attached a
+/// body to one gets the status and its other headers sent.
+fn strip_no_content_body(response: &mut Response<Body>) {
+    if response.status() == StatusCode::NO_CONTENT {
+        response.headers_mut().remove(header::CONTENT_LENGTH);
+        response.headers_mut().remove(header::TRANSFER_ENCODING);
+        *response.body_mut() = Body::empty();
+    }
+}
+
 /// Sends `response` over `conn`. Returns `Ok(true)` if the connection can
 /// carry another request, or `Ok(false)` if it must close.
 async fn respond(
     conn: &mut Conn,
     reply: Reply<ProvideResponse>,
-    response: Response<Body>,
+    mut response: Response<Body>,
     force_close: bool,
 ) -> Result<bool, Fatal> {
+    strip_no_content_body(&mut response);
     let (mut parts, mut body) = response.into_parts();
-
-    // A 204 has no content and says nothing about any. A handler that
-    // attached a body to one gets the status and its other headers sent.
-    if parts.status == StatusCode::NO_CONTENT {
-        parts.headers.remove(header::CONTENT_LENGTH);
-        parts.headers.remove(header::TRANSFER_ENCODING);
-        body = Body::empty();
-    }
 
     let direct = body
         .downcast_ref::<DirectResponseBody>()
