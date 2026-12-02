@@ -77,6 +77,12 @@ impl Sleeper {
             unsafe { libc::write(self.eventfd.as_raw_fd(), one.as_ptr().cast(), one.len()) };
         }
     }
+
+    /// Whether this worker is currently marked asleep. Used by a waking
+    /// timekeeper to hand off timer duty to an idle sibling.
+    fn is_asleep(&self) -> bool {
+        self.state.load(Ordering::SeqCst) == ASLEEP
+    }
 }
 
 /// A file that the runtime registered, watched by a multishot poll.
@@ -86,6 +92,9 @@ struct Watch {
     file: Option<OwnedFd>,
     events: u32,
     readiness: Readiness,
+    /// Remote watch id if this watch was registered from a non-worker thread,
+    /// so `unlist` can clean up `remote_watches` even when a poll fails.
+    remote_id: Option<u64>,
     /// Set when the registration has ended. The entry stays until the
     /// kernel has said that the poll is over.
     ended: bool,
@@ -261,7 +270,7 @@ impl MultiRing {
                 ));
             }
             // Tokio builds a runtime on one thread, so nothing races this.
-            reactor.start(workers, || Sleeper::new().map(Wakeup::Sleeper))?;
+            reactor.start(workers, None, || Sleeper::new().map(Wakeup::Sleeper))?;
             Ok(reactor.clone() as Arc<dyn Reactor>)
         });
         MultiRing { inner }
@@ -277,6 +286,9 @@ impl Reactor for Inner {
         fd: BorrowedFd<'_>,
         interest: Interest,
     ) -> io::Result<(Readiness, RegistrationToken)> {
+        if self.shutdown.load(Ordering::Acquire) {
+            return Err(io::Error::other("the runtime's I/O reactor has shut down"));
+        }
         // The caller may close its descriptor at any time, and the number
         // may then name another file.
         let file = fd.try_clone_to_owned()?;
@@ -285,7 +297,7 @@ impl Reactor for Inner {
 
         let token = match self.local() {
             Some(worker) => {
-                let cqe_token = worker.watch(file, events, readiness.clone());
+                let cqe_token = worker.watch(file, events, readiness.clone(), None);
                 direct_watch_token(worker.index, cqe_token)
             }
             None => {
@@ -363,7 +375,6 @@ impl Reactor for Inner {
                  a multiring needs a multi-threaded runtime"
             ),
         }
-        true
     }
 
     fn unpark(&self, worker: usize) {
@@ -413,6 +424,15 @@ impl Reactor for Inner {
         debug_assert!(
             worker.is_some_and(|worker| std::ptr::eq(Arc::as_ptr(&worker.multiring), self))
         );
+    }
+
+    fn shutdown(&self) {
+        self.shutdown.store(true, Ordering::Release);
+        if let Some(started) = self.started.get() {
+            for worker in 0..started.workers.len() {
+                self.wake(worker);
+            }
+        }
     }
 }
 
@@ -481,11 +501,16 @@ impl Worker {
         events: u32,
         readiness: Readiness,
     ) {
-        let token = self.watch(file, events, readiness);
-        self.seat()
-            .remote_watches
-            .borrow_mut()
-            .insert(remote_id, token);
+        let token = self.watch(file, events, readiness, Some(remote_id));
+        if self.seat().watches.borrow().entries[key_of(token)]
+            .1
+            .is_some()
+        {
+            self.seat()
+                .remote_watches
+                .borrow_mut()
+                .insert(remote_id, token);
+        }
     }
 
     /// Ends the watch that a thread without a ring asked for under the name
@@ -499,7 +524,13 @@ impl Worker {
 
     /// Has the ring watch `file` for `events`, reporting to `readiness`.
     /// Returns the token of the watch.
-    fn watch(&self, file: OwnedFd, events: u32, readiness: Readiness) -> u64 {
+    fn watch(
+        &self,
+        file: OwnedFd,
+        events: u32,
+        readiness: Readiness,
+        remote_id: Option<u64>,
+    ) -> u64 {
         let token = {
             let mut watches = self.seat().watches.borrow_mut();
             let index = watches.vacant.pop().unwrap_or_else(|| {
@@ -515,6 +546,7 @@ impl Worker {
                 file: Some(file),
                 events,
                 readiness,
+                remote_id,
                 ended: false,
             });
             token_of(*generation, index) | WATCH
@@ -581,11 +613,17 @@ impl Worker {
 
     /// Takes the watch `token` out of the table, making room for another.
     fn unlist(&self, token: u64) -> Watch {
-        let mut watches = self.seat().watches.borrow_mut();
-        let (generation, entry) = &mut watches.entries[key_of(token)];
-        *generation = generation.wrapping_add(1) & (WATCH_GEN_MASK as u32);
-        let watch = entry.take().expect("a watch that is in place");
-        watches.vacant.push(key_of(token) as u32);
+        let watch = {
+            let mut watches = self.seat().watches.borrow_mut();
+            let (generation, entry) = &mut watches.entries[key_of(token)];
+            *generation = generation.wrapping_add(1) & (WATCH_GEN_MASK as u32);
+            let watch = entry.take().expect("a watch that is in place");
+            watches.vacant.push(key_of(token) as u32);
+            watch
+        };
+        if let Some(remote_id) = watch.remote_id {
+            self.seat().remote_watches.borrow_mut().remove(&remote_id);
+        }
         watch
     }
 
@@ -623,6 +661,7 @@ impl Worker {
         if self.seat().fast_reap_paused.get() {
             return;
         }
+        let pending_cqes = !self.pending_cqes.borrow().is_empty();
         let (cq_nonempty, sq_empty, kernel_ready) = {
             let ring = self.ring.borrow();
             // SAFETY: the ring is only accessed from this thread, and no
@@ -642,7 +681,7 @@ impl Worker {
             !unsafe { disk.completion_shared() }.is_empty()
                 || unsafe { disk.submission_shared() }.cq_overflow()
         });
-        if !cq_nonempty && !kernel_ready && !disk_ready {
+        if !pending_cqes && !cq_nonempty && !(sq_empty && kernel_ready) && !disk_ready {
             return;
         }
         // Only enter when the submission queue is empty so active direct
@@ -666,6 +705,11 @@ impl Worker {
     /// See [`Seat::reaped`].
     fn look(&self) {
         let seat = self.seat();
+        if self.cq_overflowed() || !self.pending_cqes.borrow().is_empty() {
+            seat.reset_throttle();
+            self.turn();
+            return;
+        }
         let Some(left) = seat.submit_only_looks.get().checked_sub(1) else {
             seat.fast_reap_paused.set(false);
             self.turn();
@@ -678,19 +722,50 @@ impl Worker {
         self.kick_disk();
     }
 
+    /// Wakes one sleeping sibling so it can take over timekeeper duty when
+    /// this worker exits park while timers remain pending.
+    ///
+    /// Pairs with `park` via `SeqCst` total order: a sibling marks `ASLEEP`
+    /// before attempting the `timekeeper` CAS, while this worker clears
+    /// `timekeeper` to `0` before scanning `is_asleep()`, so a sibling either
+    /// wins `timekeeper` itself or is seen here and woken to re-park with the
+    /// timer timeout.
+    fn hand_off_timekeeper(&self) {
+        let workers = self.multiring.workers();
+        if workers.len() <= 1 {
+            return;
+        }
+        for offset in 1..workers.len() {
+            let idx = (self.index + offset) % workers.len();
+            if let Wakeup::Sleeper(sleeper) = &workers[idx].wakeup
+                && sleeper.is_asleep()
+            {
+                sleeper.wake();
+                return;
+            }
+        }
+    }
+
     /// Puts the worker to sleep in its ring until a completion comes in,
     /// another thread wakes it, or its time is up. Under [`ParkMode::Poll`],
     /// the worker is busy and only looks at its ring.
-    fn park(&self, mode: ParkMode, timers: &Timers<'_>) {
+    ///
+    /// Returns whether this worker held the shared timer-keeping role while
+    /// parked, so Tokio's `HadDriver` accounting reflects timer handoff
+    /// accurately.
+    fn park(&self, mode: ParkMode, timers: &Timers<'_>) -> bool {
         let limit = match mode {
-            ParkMode::Poll => return self.look(),
+            ParkMode::Poll => {
+                self.look();
+                return false;
+            }
             ParkMode::Park(limit) => limit,
         };
         self.seat().reset_throttle();
         // Tasks that this woke have to run before the worker may sleep.
         let delivered = self.turn();
         if delivered || self.seat().revisit.take() {
-            return;
+            return false;
         }
 
         let sleep = &self.sleeper().state;
@@ -719,12 +794,17 @@ impl Worker {
             }
             if keeper {
                 multiring.timekeeper.store(0, Ordering::SeqCst);
+                if timers.next_timeout().is_some() {
+                    self.hand_off_timekeeper();
+                }
             }
             sleep.store(AWAKE, Ordering::SeqCst);
             self.turn();
+            keeper
         } else {
             // Told to wake up before it slept.
             sleep.store(AWAKE, Ordering::SeqCst);
+            false
         }
     }
 }

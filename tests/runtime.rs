@@ -425,3 +425,41 @@ fn busy_worker_reaps_socket_before_event_interval() {
             .unwrap();
     });
 }
+
+/// When the sleeping timekeeper wakes up and becomes busy with a slow poll,
+/// an idle sibling must take over timer duty so timers fire on time.
+#[test]
+fn timer_fires_while_woken_timekeeper_is_busy() {
+    let (runtime, _multiring) = runtime(2, Config::default());
+    // Let both workers settle into park before starting.
+    std::thread::sleep(Duration::from_millis(20));
+
+    let (timer_tx, timer_rx) = std::sync::mpsc::channel();
+    let started = Instant::now();
+    runtime.spawn(async move {
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let _ = timer_tx.send(Instant::now());
+    });
+
+    // Give the timer task time to register its timer and park both workers
+    // (one as timekeeper, the other without a timeout).
+    std::thread::sleep(Duration::from_millis(15));
+
+    // Occupy whichever worker wakes up (including the timekeeper) with a long
+    // synchronous sleep; the other worker is idle and must fire the 60 ms timer.
+    let (busy_tx, busy_rx) = std::sync::mpsc::channel();
+    runtime.spawn(async move {
+        std::thread::sleep(Duration::from_millis(400));
+        let _ = busy_tx.send(());
+    });
+
+    let fired_at = timer_rx
+        .recv_timeout(Duration::from_millis(250))
+        .expect("timer stalled while one worker was busy and another was idle");
+    assert!(
+        fired_at.duration_since(started) < Duration::from_millis(250),
+        "timer fired too late: {:?}",
+        fired_at.duration_since(started)
+    );
+    busy_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+}

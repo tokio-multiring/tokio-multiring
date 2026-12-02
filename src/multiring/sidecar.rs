@@ -79,7 +79,9 @@ impl MultiRing {
         }
         let workers = handle.metrics().num_workers();
         let inner = Inner::new(config);
-        inner.start(workers, || Ok(Wakeup::Driver(Notify::new())))?;
+        inner.start(workers, Some(handle.id()), || {
+            Ok(Wakeup::Driver(Notify::new()))
+        })?;
         {
             // A runtime without an I/O driver is found out here, in the
             // caller, where tokio's panic says what is missing.
@@ -89,6 +91,34 @@ impl MultiRing {
             // SAFETY: the ring stays where it is while `rings` is locked.
             drop(unsafe { watch(ring) }?);
         }
+
+        // Roll back any workers that joined if startup fails OR if this future
+        // is cancelled while waiting for every worker to reply.
+        struct Rollback<'a> {
+            handle: &'a Handle,
+            multiring: Arc<Inner>,
+            armed: bool,
+        }
+        impl Drop for Rollback<'_> {
+            fn drop(&mut self) {
+                if !self.armed {
+                    return;
+                }
+                if let Some(disk) = &self.multiring.disk {
+                    disk.plan.release_disk_claim();
+                }
+                let multiring = self.multiring.clone();
+                self.handle.run_on_each_worker(move |_| {
+                    let multiring = multiring.clone();
+                    move || Worker::leave(&multiring)
+                });
+            }
+        }
+        let mut rollback = Rollback {
+            handle: &handle,
+            multiring: inner.clone(),
+            armed: true,
+        };
 
         let (joined, mut results) = mpsc::unbounded_channel();
         let multiring = inner.clone();
@@ -108,14 +138,8 @@ impl MultiRing {
                 }
             }
         }
-        if let Err(error) = result {
-            let multiring = inner.clone();
-            handle.run_on_each_worker(move |_| {
-                let multiring = multiring.clone();
-                move || Worker::leave(&multiring)
-            });
-            return Err(error);
-        }
+        result?;
+        rollback.armed = false;
         Ok(MultiRing { inner })
     }
 }
@@ -154,7 +178,11 @@ impl Worker {
             let driver = Driver::Sidecar(Seat::default());
             let worker = Rc::new(Worker::new(multiring, index, rings, driver));
             worker.listen_for_disk();
-            tokio::task::spawn_worker_local(drive(worker.clone(), readable));
+            let handle = DriverHandle {
+                readable,
+                worker: worker.clone(),
+            };
+            tokio::task::spawn_worker_local(drive(handle));
             *current = Some(worker);
             Ok(())
         })
@@ -202,13 +230,40 @@ impl AsRawFd for RingFd {
     }
 }
 
+/// Owns the ring's `AsyncFd` watch ahead of the `Worker` so dropping it
+/// (whether on normal exit, cancellation, or before first poll) always:
+/// 1. clears `CURRENT` while still on the live worker thread (avoiding
+///    `Worker::drop` inside OS thread TLS teardown),
+/// 2. drops `readable` to deregister the ring fd from Tokio's driver while the
+///    ring is still open, and
+/// 3. drops `worker` last.
+struct DriverHandle {
+    readable: AsyncFd<RingFd>,
+    worker: Rc<Worker>,
+}
+
+impl Drop for DriverHandle {
+    fn drop(&mut self) {
+        let _ = CURRENT.try_with(|current| {
+            let mut current = current.borrow_mut();
+            if current
+                .as_ref()
+                .is_some_and(|worker| Rc::ptr_eq(worker, &self.worker))
+            {
+                current.take();
+            }
+        });
+    }
+}
+
 /// The task that drives a worker's rings: it takes a turn whenever tokio's
 /// driver finds the ring readable, which completions make it, and whenever
 /// the worker is given something to submit.
-///
-/// Arguments drop in reverse order, so the ring is taken off tokio's driver
-/// while it is still open.
-async fn drive(worker: Rc<Worker>, readable: AsyncFd<RingFd>) {
+async fn drive(handle: DriverHandle) {
+    let DriverHandle {
+        ref readable,
+        ref worker,
+    } = handle;
     let Driver::Sidecar(seat) = &worker.driver else {
         unreachable!("only a sidecar's worker has a driver task")
     };

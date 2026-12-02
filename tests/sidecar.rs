@@ -141,3 +141,32 @@ fn shutdown_cancels_what_is_in_flight() {
     drop(runtime);
     assert_eq!(multiring.in_flight(), 0);
 }
+
+/// Dropping `MultiRing::sidecar` mid-startup rolls back any workers that
+/// already joined, so a later call on the same runtime succeeds.
+#[test]
+fn cancelling_sidecar_startup_rolls_back_workers() {
+    use std::future::Future;
+    use std::task::{Context, Waker};
+
+    let runtime = builder(2).build().unwrap();
+    runtime.block_on(async {
+        {
+            let mut starting = Box::pin(MultiRing::sidecar(Config::default()));
+            let mut cx = Context::from_waker(Waker::noop());
+            // First poll creates rings and queues `Worker::join` on every worker.
+            let _ = starting.as_mut().poll(&mut cx);
+            // Drop without awaiting completion to trigger rollback.
+        }
+        // Let workers process the queued join + leave closures.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let multiring = MultiRing::sidecar(Config::default())
+            .await
+            .expect("sidecar startup should succeed after cancelled attempt");
+        tokio::spawn(async move { multiring.nop().await })
+            .await
+            .unwrap()
+            .unwrap();
+    });
+}

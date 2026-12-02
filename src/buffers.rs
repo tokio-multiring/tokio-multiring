@@ -18,16 +18,32 @@ const PAGE: usize = 4096;
 /// The kernel's limit on the size of one registered buffer.
 const MAX_REGISTERED: usize = 1 << 30;
 
-struct Inner {
+struct Mapping {
     base: NonNull<u8>,
     mapped: usize,
+}
+
+impl Drop for Mapping {
+    fn drop(&mut self) {
+        // SAFETY: the mapping was created with this address and length, and
+        // no `FixedBuf` is left to point into it. `Inner` declares `registry`
+        // ahead of `mapping`, so the registry ring is dropped first; any other
+        // rings that still hold a cloned registration keep the pages pinned in
+        // the kernel until those rings drop.
+        unsafe { libc::munmap(self.base.as_ptr().cast(), self.mapped) };
+    }
+}
+
+struct Inner {
     buf_size: usize,
     /// How many buffers share one registered buffer.
     bufs_per_registered: usize,
     /// Whether the mapping was made with transparent huge pages asked for.
     huge_pages: bool,
-    /// Holds the registration that other rings clone.
+    /// Holds the registration that other rings clone. Declared ahead of
+    /// `mapping` so it drops before the mapping is unmapped.
     registry: IoUring,
+    mapping: Mapping,
     free: Mutex<Vec<u32>>,
     /// One permit per entry of `free`.
     available: Semaphore,
@@ -38,15 +54,6 @@ struct Inner {
 unsafe impl Send for Inner {}
 // SAFETY: as above.
 unsafe impl Sync for Inner {}
-
-impl Drop for Inner {
-    fn drop(&mut self) {
-        // SAFETY: the mapping was created with this address and length, and
-        // no `FixedBuf` is left to point into it. Rings that still hold a
-        // clone of the registration keep the pages themselves pinned.
-        unsafe { libc::munmap(self.base.as_ptr().cast(), self.mapped) };
-    }
-}
 
 /// A fixed set of equally sized, page-aligned buffers that rings can use
 /// without mapping and pinning memory on every operation. Cheap to clone.
@@ -124,14 +131,18 @@ impl BufferPool {
         // SAFETY: the range is the mapping just created.
         unsafe { libc::madvise(base, mapped, advice) };
 
-        // From here on `inner` owns the mapping and unmaps it on any error.
-        let inner = Inner {
+        // From here on `mapping` owns the mapping and unmaps it on any error
+        // (including if `IoUring::new` fails before `inner` is constructed).
+        let mapping = Mapping {
             base: NonNull::new(base.cast()).expect("mmap returned a null mapping"),
             mapped,
+        };
+        let inner = Inner {
             buf_size,
             bufs_per_registered,
             huge_pages,
             registry: IoUring::new(1)?,
+            mapping,
             free: Mutex::new((0..ids).rev().collect()),
             available: Semaphore::new(count),
         };
@@ -141,13 +152,12 @@ impl BufferPool {
             .step_by(registered_size)
             .map(|offset| libc::iovec {
                 // SAFETY: `offset` is within the mapping.
-                iov_base: unsafe { inner.base.add(offset) }.as_ptr().cast(),
+                iov_base: unsafe { inner.mapping.base.add(offset) }.as_ptr().cast(),
                 iov_len: registered_size.min(mapped - offset),
             })
             .collect();
-        // SAFETY: the ranges lie within the mapping, which outlives the
-        // registry ring: `Inner` drops its fields only after `drop` has
-        // run, and by then nothing can start an operation on these buffers.
+        // SAFETY: the ranges lie within `inner.mapping`, which is declared
+        // after `inner.registry` and therefore outlives it.
         unsafe { inner.registry.submitter().register_buffers(&registered) }?;
 
         Ok(BufferPool {
@@ -162,7 +172,7 @@ impl BufferPool {
 
     /// Number of buffers in the pool.
     pub fn count(&self) -> usize {
-        self.inner.mapped / self.inner.buf_size
+        self.inner.mapping.mapped / self.inner.buf_size
     }
 
     /// Number of buffers not currently handed out.
@@ -294,7 +304,13 @@ impl FixedBuf {
     /// Start of the buffer.
     pub(crate) fn ptr(&self) -> *mut u8 {
         // SAFETY: `id` names a buffer of the mapping.
-        unsafe { self.pool.base.add(self.id as usize * self.pool.buf_size) }.as_ptr()
+        unsafe {
+            self.pool
+                .mapping
+                .base
+                .add(self.id as usize * self.pool.buf_size)
+        }
+        .as_ptr()
     }
 
     /// Start of the bytes past the contents.

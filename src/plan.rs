@@ -4,10 +4,10 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 
-use tokio::runtime::{Builder, Runtime, RuntimeFlavor};
+use tokio::runtime::{Builder, Id as RuntimeId, Runtime, RuntimeFlavor};
 
 /// CPUs that are meant to work together, typically the ones sharing a
 /// last-level cache.
@@ -39,6 +39,11 @@ struct Inner {
     /// Where the runtime's other threads may run.
     worker_cpus: Vec<u32>,
     built: AtomicBool,
+    /// Set once the runtime is built, so sidecar mode can verify the plan
+    /// belongs to the current runtime rather than another one.
+    runtime_id: OnceLock<RuntimeId>,
+    /// Ensures one plan attaches disk rings to at most one multiring.
+    disk_claimed: AtomicBool,
 }
 
 /// Decides, before a runtime is built, which CPU each of its threads runs
@@ -95,6 +100,8 @@ impl Plan {
                 seats,
                 domains,
                 built: AtomicBool::new(false),
+                runtime_id: OnceLock::new(),
+                disk_claimed: AtomicBool::new(false),
             }),
         })
     }
@@ -151,7 +158,7 @@ impl Plan {
     /// fails.
     pub fn build(&self, builder: &mut Builder) -> io::Result<Runtime> {
         let invalid = |message| Err(io::Error::new(io::ErrorKind::InvalidInput, message));
-        if self.inner.built.swap(true, Ordering::Relaxed) {
+        if self.inner.built.swap(true, Ordering::AcqRel) {
             return invalid("a plan places the threads of one runtime");
         }
 
@@ -166,6 +173,7 @@ impl Plan {
         if runtime.handle().runtime_flavor() != RuntimeFlavor::MultiThread {
             return invalid("a plan needs a multi-threaded runtime");
         }
+        let _ = self.inner.runtime_id.set(runtime.handle().id());
 
         // A thread cannot tell at its start whether it will run a worker:
         // the runtime starts workers and threads for blocking work the same
@@ -196,9 +204,26 @@ impl Plan {
         pin(&[cpu])
     }
 
-    /// Whether this plan has built a runtime, or is building one.
-    pub(crate) fn has_built(&self) -> bool {
-        self.inner.built.load(Ordering::Relaxed)
+    /// Claims this plan for attaching disk rings to a multiring.
+    ///
+    /// When `runtime` is `Some` (sidecar mode), verifies that this plan built
+    /// that exact runtime. When `None` (reactor mode, called inside
+    /// `Builder::build` before `Plan::build` has the runtime id), verifies that
+    /// `Plan::build` is in progress and has not already finished or been
+    /// claimed by another multiring.
+    pub(crate) fn claim_disk(&self, runtime: Option<RuntimeId>) -> bool {
+        let matches = match runtime {
+            Some(id) => self.inner.runtime_id.get() == Some(&id),
+            None => {
+                self.inner.built.load(Ordering::Acquire) && self.inner.runtime_id.get().is_none()
+            }
+        };
+        matches && !self.inner.disk_claimed.swap(true, Ordering::AcqRel)
+    }
+
+    /// Releases a disk-ring claim if startup failed before rings were installed.
+    pub(crate) fn release_disk_claim(&self) {
+        self.inner.disk_claimed.store(false, Ordering::Release);
     }
 
     /// Index of the domain that the worker with index `worker` is in.

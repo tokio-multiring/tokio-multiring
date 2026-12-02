@@ -3,12 +3,13 @@ use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::ptr::NonNull;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::task::Waker;
 use std::time::Duration;
 
 use io_uring::{IoUring, cqueue, opcode, squeue, types};
+use tokio::runtime::Id as RuntimeId;
 use tokio::runtime::reactor::Readiness;
 use tokio::sync::Notify;
 
@@ -183,6 +184,9 @@ struct Inner {
     /// runtime's timers. Zero when no worker does, which is never the case
     /// while all of them sleep. Reactor mode only.
     timekeeper: AtomicUsize,
+    /// Set by `Reactor::shutdown` once runtime teardown begins. Reactor mode
+    /// only.
+    shutdown: AtomicBool,
 }
 
 /// Names an in-flight operation: the worker whose ring runs it, its token
@@ -411,6 +415,7 @@ impl Inner {
             next_remote: AtomicUsize::new(0),
             next_remote_watch: AtomicU64::new(1),
             timekeeper: AtomicUsize::new(0),
+            shutdown: AtomicBool::new(false),
         })
     }
 
@@ -428,7 +433,12 @@ impl Inner {
 
     /// Creates the rings of a runtime with this many workers, each to be
     /// woken the way `wakeup` makes for it.
-    fn start(&self, workers: usize, wakeup: fn() -> io::Result<Wakeup>) -> io::Result<()> {
+    fn start(
+        &self,
+        workers: usize,
+        runtime: Option<RuntimeId>,
+        wakeup: fn() -> io::Result<Wakeup>,
+    ) -> io::Result<()> {
         let invalid = |message| io::Error::new(io::ErrorKind::InvalidInput, message);
         if self.started.get().is_some() {
             return Err(io::Error::new(
@@ -436,16 +446,27 @@ impl Inner {
                 "this multiring already drives a runtime",
             ));
         }
+        let mut claimed_plan = None;
         let disk = match &self.disk {
             Some(_) if self.buffers.is_none() => {
                 return Err(invalid("disk rings need a buffer pool"));
             }
             // The disk rings are grouped by the domains of the plan, which
-            // only means something if it also places the workers.
-            Some(disk) if !disk.plan.has_built() || disk.plan.worker_count() != workers => {
+            // only means something if it also places the workers of this
+            // exact runtime.
+            Some(disk) if disk.plan.worker_count() != workers || !disk.plan.claim_disk(runtime) => {
                 return Err(invalid("the disk plan is not the one building the runtime"));
             }
-            Some(disk) => Some(Disk::new(disk)?),
+            Some(disk) => {
+                claimed_plan = Some(&disk.plan);
+                match Disk::new(disk) {
+                    Ok(d) => Some(d),
+                    Err(error) => {
+                        disk.plan.release_disk_claim();
+                        return Err(error);
+                    }
+                }
+            }
             None => None,
         };
 
@@ -479,13 +500,25 @@ impl Inner {
                     rings: Mutex::new(Some(Rings { ring, disk })),
                 })
             })
-            .collect::<io::Result<_>>()?;
+            .collect::<io::Result<_>>();
+        let shared = match shared {
+            Ok(shared) => shared,
+            Err(error) => {
+                if let Some(plan) = claimed_plan {
+                    plan.release_disk_claim();
+                }
+                return Err(error);
+            }
+        };
 
         let started = Started {
             workers: shared,
             _disk: disk,
         };
         self.started.set(started).map_err(|_| {
+            if let Some(plan) = claimed_plan {
+                plan.release_disk_claim();
+            }
             io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 "this multiring already drives a runtime",
@@ -557,6 +590,9 @@ struct Worker {
     /// Completions whose future was busy with its waker when they came in:
     /// token, result and flags.
     deferred: RefCell<Vec<(u64, i32, u32)>>,
+    /// Completions drained out of the ring inside `push` to relieve CQ
+    /// overflow, held until `reap` delivers them.
+    pending_cqes: RefCell<Vec<(u64, i32, u32)>>,
     /// Scratch space for `turn` and `reap`, kept to reuse the allocations.
     remote: RefCell<Vec<Remote>>,
     completions: RefCell<Vec<(u64, i32, u32)>>,
@@ -588,6 +624,7 @@ impl Worker {
             slots: RefCell::new(Vec::new()),
             free: RefCell::new(Vec::new()),
             deferred: RefCell::new(Vec::new()),
+            pending_cqes: RefCell::new(Vec::new()),
             remote: RefCell::new(Vec::new()),
             completions: RefCell::new(Vec::new()),
             wakers: RefCell::new(Vec::new()),
@@ -825,6 +862,23 @@ impl Worker {
         self.wakers.replace(wakers);
     }
 
+    /// Drains ready CQEs from `ring` into `pending_cqes` without touching
+    /// slots or running foreign wakers, relieving CQ overflow inside `push`.
+    fn drain_cq(&self, ring: &mut IoUring) -> usize {
+        let mut pending = self.pending_cqes.borrow_mut();
+        let before = pending.len();
+        pending.extend(
+            ring.completion()
+                .map(|cqe| (cqe.user_data(), cqe.result(), cqe.flags())),
+        );
+        let drained = pending.len() - before;
+        drop(pending);
+        if drained > 0 {
+            self.revisit();
+        }
+        drained
+    }
+
     /// Queues `entry`, flushing the submission queue to the kernel first if
     /// it is full.
     fn push(&self, entry: &squeue::Entry) -> io::Result<()> {
@@ -839,6 +893,19 @@ impl Worker {
             match ring.submit() {
                 Ok(_) => {}
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                // Out of completion-queue space: drain ready CQEs into
+                // `pending_cqes` so the kernel can flush overflowed events and
+                // accept submissions, then retry.
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::ResourceBusy | io::ErrorKind::WouldBlock
+                    ) =>
+                {
+                    if self.drain_cq(&mut ring) == 0 {
+                        return Err(error);
+                    }
+                }
                 Err(error) => return Err(error),
             }
         }
@@ -939,7 +1006,7 @@ impl Worker {
             self.enter();
             self.kick_disk();
             delivered |= self.reap();
-            if !self.kernel_holds_completions() {
+            if !self.kernel_holds_completions() && self.pending_cqes.borrow().is_empty() {
                 break delivered;
             }
         }
@@ -951,14 +1018,16 @@ impl Worker {
         self.kick_disk();
         let ring = self.ring.borrow();
         let result = match limit {
-            None => ring.submit_and_wait(1),
-            Some(limit) => {
+            // `__kernel_timespec::tv_sec` is signed 64-bit; values beyond
+            // `i64::MAX` seconds would wrap negative and fail with `EINVAL`.
+            Some(limit) if limit.as_secs() <= i64::MAX as u64 => {
                 let limit = types::Timespec::new()
                     .sec(limit.as_secs())
                     .nsec(limit.subsec_nanos());
                 let args = types::SubmitArgs::new().timespec(&limit);
                 ring.submitter().submit_with_args(1, &args)
             }
+            _ => ring.submit_and_wait(1),
         };
         match result.map_err(|error| (error.raw_os_error(), error)) {
             Ok(_) => {}
@@ -968,6 +1037,21 @@ impl Worker {
             // As in `enter`, there is no safe way to carry on.
             Err((_, error)) => panic!("io_uring_enter failed: {error}"),
         }
+    }
+
+    /// Whether either ring's completion queue has overflowed in the kernel.
+    fn cq_overflowed(&self) -> bool {
+        let ring = self.ring.borrow();
+        // SAFETY: the submission queue is only accessed from this thread,
+        // and no other handle to it is alive here.
+        if unsafe { ring.submission_shared() }.cq_overflow() {
+            return true;
+        }
+        self.disk.as_ref().is_some_and(|disk| {
+            let ring = disk.borrow();
+            // SAFETY: as above. The kernel thread only reads the queue.
+            unsafe { ring.submission_shared() }.cq_overflow()
+        })
     }
 
     /// Whether the kernel has completions that only an enter will deliver:
@@ -1032,6 +1116,10 @@ impl Worker {
             !self.resolve(token, result, flags, &mut wakers, &mut released)
         });
         let mut delivered = deferred.len() < before;
+
+        let mut pending = self.pending_cqes.take();
+        completions.append(&mut pending);
+        self.pending_cqes.replace(pending);
 
         for ring in std::iter::once(&self.ring).chain(&self.disk) {
             let mut ring = ring.borrow_mut();

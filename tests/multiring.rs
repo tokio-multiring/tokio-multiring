@@ -468,3 +468,77 @@ fn a_multiring_drives_one_runtime() {
             .unwrap();
     });
 }
+
+/// A panic while updating a future's waker must release the arbiter lock so
+/// dropping the future cancels cleanly instead of deadlocking forever.
+#[test]
+fn panicking_waker_clone_does_not_deadlock_drop() {
+    use std::task::{RawWaker, RawWakerVTable, Waker};
+
+    fn panicking_waker() -> Waker {
+        fn clone(_: *const ()) -> RawWaker {
+            panic!("waker clone failed");
+        }
+        fn noop(_: *const ()) {}
+        static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, noop, noop, noop);
+        // SAFETY: vtable functions never dereference the null data pointer.
+        unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) }
+    }
+
+    let (runtime, multiring) = runtime(Config::default());
+    let (reader, _writer) = socket_pair();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut read = Box::pin(multiring.read_at(reader, Vec::with_capacity(16), 0));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(read.as_mut().poll(&mut cx).is_pending());
+
+        // Re-polling with a waker whose `clone` panics triggers unwind inside
+        // `set_waker` while the arbiter lock is held, followed by `Op::drop`.
+        let bad = panicking_waker();
+        let mut bad_cx = Context::from_waker(&bad);
+        let _ = read.as_mut().poll(&mut bad_cx);
+    }));
+    assert!(result.is_err());
+
+    runtime.block_on(async {
+        wait_for_idle(&multiring).await;
+    });
+}
+
+/// Pushing more immediate operations in a single poll than the completion queue
+/// holds must drain ready CQEs instead of failing with `EBUSY`.
+#[test]
+fn cq_overflow_during_push_drains_instead_of_failing() {
+    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    builder.worker_threads(1).enable_time();
+    let (runtime, multiring) = support::build(
+        &mut builder,
+        Config {
+            sq_entries: 2,
+            ..Config::default()
+        },
+    )
+    .unwrap();
+
+    runtime.block_on(async {
+        tokio::spawn(async move {
+            // Submit 64 nops on the single worker within one task poll,
+            // overflowing both the 2-entry SQ and 4-entry CQ inside `push`.
+            let mut pending = Vec::new();
+            for _ in 0..64 {
+                let mut nop = Box::pin(multiring.nop());
+                let poll = std::future::poll_fn(|cx| Poll::Ready(nop.as_mut().poll(cx))).await;
+                match poll {
+                    Poll::Ready(res) => res.unwrap(),
+                    Poll::Pending => pending.push(nop),
+                }
+            }
+            for nop in pending {
+                nop.await.unwrap();
+            }
+            assert_eq!(multiring.in_flight(), 0);
+        })
+        .await
+        .unwrap();
+    });
+}

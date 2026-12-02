@@ -515,9 +515,16 @@ impl Future for Op {
 
                 let arbiter = this.multiring.arbiter(&ticket);
                 if arbiter.lock_waker(ticket.generation()) {
-                    // SAFETY: the waker lock is held.
+                    struct Unlock<'a>(&'a crate::landing::Arbiter, u32);
+                    impl Drop for Unlock<'_> {
+                        fn drop(&mut self) {
+                            self.0.unlock_waker(self.1);
+                        }
+                    }
+                    let _unlock = Unlock(arbiter, ticket.generation());
+                    // SAFETY: the waker lock is held, and `_unlock` releases it
+                    // even if cloning or dropping a waker panics.
                     unsafe { this.landing.set_waker(cx.waker()) };
-                    arbiter.unlock_waker(ticket.generation());
                 } else {
                     // The reactor is delivering right now. It wakes the
                     // waker it finds, which may not be this one.
