@@ -14,6 +14,6 @@ libc = "0.2"
 log = "0.4"
 tokio = { git = "https://github.com/tokio-multiring/tokio", branch = "io-reactor-wl", features = ["macros", "rt-multi-thread", "sync", "time", "worker-local"] }
 tokio-multiring = { path = ".." }
-# The server half of ureq-proto, carrying the two open upstream PRs (#60, #61)
-# on top of algesten/ureq-proto main.
-ureq-proto = { git = "https://github.com/lthiery/ureq-proto", branch = "axum-proto", default-features = false, features = ["server"] }
+# The server half of ureq-proto from algesten/ureq-proto main, patched to the
+# vendored snapshot in the workspace manifest.
+ureq-proto = { git = "https://github.com/algesten/ureq-proto", default-features = false, features = ["server"] }

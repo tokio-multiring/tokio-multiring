@@ -193,7 +193,7 @@ This is an experimental systems workspace (`publish = false`, Linux-only, Rust 1
 The workspace uses a Tokio fork and two vendored dependency patches.
 
 - **[`tokio-multiring/tokio`](https://github.com/tokio-multiring/tokio)** (`io-reactor-wl` branch) — adds the unstable `runtime::reactor::Reactor` / `Builder::io_reactor` seam and worker-local placement APIs (`run_on_each_worker`, `run_on_any_worker`) on top of stock crates.io `mio`.
-- **[`lthiery/ureq-proto`](https://github.com/lthiery/ureq-proto)** (`axum-proto` branch) — tracks `algesten/ureq-proto` `main` plus two small open PRs ([#60](https://github.com/algesten/ureq-proto/pull/60), [#61](https://github.com/algesten/ureq-proto/pull/61)). The vendored snapshot adds independent request decoding and response encoding.
+- **[`algesten/ureq-proto`](https://github.com/algesten/ureq-proto)** (`main`, unreleased past 0.7.1) — the vendored snapshot adds independent request decoding and response encoding.
 - **axum-core 0.5.6** — the vendored snapshot adds shared downcasting for the immediate body passed to `Body::new`. This lets the adapter recognize its own body and honor middleware wrappers and replacements.
 
 ### Current constraints

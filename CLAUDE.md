@@ -65,7 +65,7 @@ RUSTDOCFLAGS="--cfg tokio_unstable -D warnings" cargo doc --offline --workspace 
 |---|---|---|
 | tokio | `https://github.com/tokio-multiring/tokio`, branch `io-reactor-wl` (`io-reactor` merged with `local-worker-v3` `ff2d7368`; `[patch.crates-io]` unifies axum/hyper-util onto it) | the reactor seam (`runtime::reactor::Reactor`, `Builder::io_reactor`) and upgraded worker-local tasks (`spawn_worker_local`, `run_on_each_worker`, `run_on_any_worker`, `worker_local_queue_interval`); uses stock crates.io `mio` |
 | axum-core | Vendored 0.5.6 | Shared downcast of the immediate body for adapter fast paths |
-| ureq-proto | `https://github.com/lthiery/ureq-proto`, branch `axum-proto` (`algesten/ureq-proto` `main` + open PRs #60 and #61) | server state machine with HTTP/1.0 framing, strict transfer-encoding, any-final-status `Send100::reject`, chunked finish capacity check, and a vendored request/response split |
+| ureq-proto | Vendored from `algesten/ureq-proto` `main` (unreleased past 0.7.1) + a local request/response split patch | server state machine with HTTP/1.0 framing, strict transfer-encoding, any-final-status `Send100::reject`, chunked finish capacity check, and a vendored request/response split |
 
 ## Layout
 

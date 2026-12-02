@@ -28,4 +28,4 @@ tokio-multiring = { path = ".." }
 
 [dev-dependencies]
 tower-service = "0.3"
-ureq-proto = { git = "https://github.com/lthiery/ureq-proto", branch = "axum-proto", default-features = false, features = ["server"] }
+ureq-proto = { git = "https://github.com/algesten/ureq-proto", default-features = false, features = ["server"] }

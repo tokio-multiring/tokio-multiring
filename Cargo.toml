@@ -29,5 +29,5 @@ members = ["s3", "multiring-axum", "s3-axum"]
 axum-core = { path = "vendor/axum-core" }
 tokio = { git = "https://github.com/tokio-multiring/tokio", branch = "io-reactor-wl" }
 
-[patch."https://github.com/lthiery/ureq-proto"]
+[patch."https://github.com/algesten/ureq-proto"]
 ureq-proto = { path = "vendor/ureq-proto" }
