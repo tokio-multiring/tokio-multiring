@@ -15,9 +15,10 @@ Three crates in one workspace:
   (checkout `~/axum-ureq`), generic over a `Transport`. This crate's
   `axum-ureq` feature provides `MultiRingTransport` (`src/axum_transport.rs`),
   which gives its handlers registered buffers, coalesced head+body vectored
-  sends, and `send_zc_vectored`. axum-ureq's tests run on that transport
-  through a dev-dependency on this repository, so a change to the transport
-  is tested by pushing here and running `cargo test` there.
+  sends, and `send_zc_vectored`. axum-ureq's tests are a crate generic over
+  the transport (`axum-ureq-conformance`), and `tests/axum_transport.rs` runs
+  them on `MultiRingTransport`. axum-ureq itself builds and tests on stock
+  Tokio and knows nothing of this repository.
 - **`s3-axum`** (`s3-axum/`): unified Axum S3 app (one `axum::Router`,
   middleware, `ListBuckets`/`ListObjectsV2`, optional AWS SigV4 + `aws-chunked`)
   running on **three** runtimes/backends: `--runtime multiring` (`tokio-multiring`
@@ -65,7 +66,7 @@ RUSTDOCFLAGS="--cfg tokio_unstable -D warnings" cargo doc --offline --workspace 
 | Crate | Source | Why |
 |---|---|---|
 | tokio | `https://github.com/tokio-multiring/tokio`, branch `io-reactor-wl` (`io-reactor` merged with `local-worker-v3` `ff2d7368`; `[patch.crates-io]` unifies axum/hyper-util onto it) | the reactor seam (`runtime::reactor::Reactor`, `Builder::io_reactor`) and upgraded worker-local tasks (`spawn_worker_local`, `run_on_each_worker`, `run_on_any_worker`, `worker_local_queue_interval`); uses stock crates.io `mio` |
-| axum-ureq | `https://github.com/tokio-multiring/axum-ureq`, branch `main` | HTTP/1.1 server for axum Routers; `Cargo.lock` pins its revision, `cargo update -p axum-ureq` moves it |
+| axum-ureq, axum-ureq-conformance | `https://github.com/tokio-multiring/axum-ureq`, branch `main` | HTTP/1.1 server for axum Routers, and its transport tests (dev-dependency); `Cargo.lock` pins their revision, `cargo update -p axum-ureq` moves it |
 | axum-core | Vendored 0.5.6 | `Body::downcast_ref`, which axum-ureq's direct bodies need (tokio-rs/axum issue 4022) |
 | ureq-proto | `https://github.com/tokio-multiring/ureq-proto`, branch `server-split`: `algesten/ureq-proto` `main` (unreleased past 0.7.1) + one commit, the request/response split. The same source axum-ureq uses, so the workspace builds one copy | server state machine with HTTP/1.0 framing, strict transfer-encoding, any-final-status `Send100::reject`, chunked finish capacity check, and the request/response split |
 

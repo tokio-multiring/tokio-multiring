@@ -25,8 +25,13 @@ tokio = { git = "https://github.com/tokio-multiring/tokio", branch = "io-reactor
 axum-ureq = ["dep:axum-ureq", "dep:log"]
 
 [dev-dependencies]
+axum-ureq-conformance = { git = "https://github.com/tokio-multiring/axum-ureq", branch = "main" }
 libc = "0.2"
 tokio = { git = "https://github.com/tokio-multiring/tokio", branch = "io-reactor-wl", features = ["macros", "net", "io-util", "time"] }
+
+[[test]]
+name = "axum_transport"
+required-features = ["axum-ureq"]
 
 [workspace]
 members = ["s3", "s3-axum"]
