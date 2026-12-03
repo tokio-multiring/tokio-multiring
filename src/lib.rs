@@ -53,6 +53,8 @@
 //! `--cfg tokio_unstable`. The sidecar uses only that fork's worker-local
 //! tasks, not its reactor seam.
 
+#[cfg(feature = "axum-ureq")]
+mod axum_transport;
 mod buffers;
 mod landing;
 mod multiring;
@@ -61,6 +63,8 @@ mod op;
 mod ops;
 mod plan;
 
+#[cfg(feature = "axum-ureq")]
+pub use axum_transport::MultiRingTransport;
 pub use buffers::{BufferPool, FixedBuf};
 pub use multiring::{Config, DiskConfig, MultiRing};
 pub use net::{TcpListener, TcpStream};

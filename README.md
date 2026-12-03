@@ -26,14 +26,13 @@ let runtime = builder.build()?;
 let multiring = MultiRing::sidecar(config).await?;
 ```
 
-To test this end-to-end against real HTTP workloads rather than echo microbenchmarks alone, the workspace also includes `multiring-axum` (serving unmodified `axum::Router`s over `tokio-multiring` and `ureq-proto`, using the vendored axum-core body API) and `s3-axum` (a single Axum S3 server that runs on `tokio-multiring`, standard Tokio/Hyper, or mainline Tokio's `io-uring` `tokio::fs` over the same on-disk format).
+To test this end-to-end against real HTTP workloads rather than echo microbenchmarks alone, the crate provides a transport for [`axum-ureq`](https://github.com/tokio-multiring/axum-ureq) (which serves unmodified `axum::Router`s over `ureq-proto`), and the workspace includes `s3-axum` (a single Axum S3 server that runs on `tokio-multiring`, standard Tokio/Hyper, or mainline Tokio's `io-uring` `tokio::fs` over the same on-disk format).
 
 ## Workspace crates
 
 | Crate | Path | Description |
 |---|---|---|
 | **`tokio-multiring`** | `.` | Per-worker `io_uring` rings, as Tokio's I/O driver through the `Reactor` seam or as a sidecar to it, `Send` completion ops, `BufferPool`/`FixedBuf`, `Plan` CPU/L3 pinning, and optional polled disk rings. |
-| **`multiring-axum`** | `multiring-axum/` | Serves any `axum::Router` (or compatible `tower_service::Service`) over `tokio-multiring` and `ureq-proto`. Standard extractors, responses, and Tower middleware work unmodified; handlers can opt into `DirectBody` (with transparent Hyper fallback) and `DirectResponse` / `DirectWrite` for registered buffers and `send_zc_vectored`. |
 | **`multiring-s3`** | `s3/` | Hand-rolled striped S3-style object server built directly on `tokio-multiring` and `ureq-proto`, kept as a low-overhead reference baseline. |
 | **`s3-axum`** | `s3-axum/` | Unified Axum S3 server (`ListBuckets`, `ListObjectsV2`, optional AWS SigV4 + `aws-chunked`, Tower middleware) selectable across `--runtime multiring`, `--runtime tokio`, and `--runtime tokio-uring`, interoperating on the exact same striped on-disk format. |
 
@@ -194,7 +193,8 @@ The workspace uses a Tokio fork and two vendored dependency patches.
 
 - **[`tokio-multiring/tokio`](https://github.com/tokio-multiring/tokio)** (`io-reactor-wl` branch) — adds the unstable `runtime::reactor::Reactor` / `Builder::io_reactor` seam and worker-local placement APIs (`run_on_each_worker`, `run_on_any_worker`) on top of stock crates.io `mio`.
 - **[`algesten/ureq-proto`](https://github.com/algesten/ureq-proto)** (`main`, unreleased past 0.7.1) — the vendored snapshot adds independent request decoding and response encoding.
-- **axum-core 0.5.6** — the vendored snapshot adds shared downcasting for the immediate body passed to `Body::new`. This lets the adapter recognize its own body and honor middleware wrappers and replacements.
+- **[`tokio-multiring/axum-ureq`](https://github.com/tokio-multiring/axum-ureq)** (`main`) — the HTTP/1.1 server that runs `axum::Router`s; this crate's `axum-ureq` feature provides its `MultiRingTransport`.
+- **axum-core 0.5.6** — the vendored snapshot adds shared downcasting for the immediate body passed to `Body::new`. This lets axum-ureq recognize its own body and honor middleware wrappers and replacements.
 
 ### Current constraints
 
@@ -202,7 +202,7 @@ The workspace uses a Tokio fork and two vendored dependency patches.
 - **Multi-threaded runtime without `block_in_place`:** each ring is `SINGLE_ISSUER` and tied to its worker thread; use `spawn_blocking` instead. This holds in both modes.
 - **No `tokio::signal` or `tokio::process` with `MultiRing::install`:** Tokio's mio/epoll driver is not constructed on such a runtime, so APIs that require it panic. With `MultiRing::sidecar` they work as usual.
 - **With `MultiRing::install`, a Tokio socket's readiness comes from one worker's ring:** the worker that registered it. Its tasks can still be stolen, but if that worker is stuck in a long poll, readiness for its sockets waits, where an idle worker would pick up Tokio's shared epoll. A socket dropped on another thread is closed when its worker next looks at its ring; dropped on its own worker it is closed at once. Each registered socket costs a second file descriptor.
-- **`multiring-axum` is HTTP/1.1 request and response only:** no upgrades (`WebSocketUpgrade`, `CONNECT` tunnels), no `ConnectInfo`, no response trailers, no graceful shutdown handle, and no timeout on a body that a client sends slowly (only on an idle connection, when `idle_timeout` is set).
+- **`axum-ureq` is HTTP/1.1 request and response only:** no upgrades (`WebSocketUpgrade`, `CONNECT` tunnels), no `ConnectInfo`, no response trailers, no graceful shutdown handle, and no timeout on a body that a client sends slowly (only on an idle connection, when `idle_timeout` is set).
 - **Registered buffers & `RLIMIT_MEMLOCK`:** large buffer pools require an adequate `ulimit -l` (e.g. `unlimited`).
 - **Polled disk rings (`--polled`):** require `O_DIRECT` on a block device/filesystem with poll queues (e.g. NVMe with `nvme.poll_queues=N`, or `null_blk` with `poll_queues`).
 
@@ -224,7 +224,7 @@ RUSTDOCFLAGS="--cfg tokio_unstable -D warnings" cargo doc --workspace --no-deps
 ```sh
 cargo build --release -p s3-axum
 
-# MultiRing (io_uring + multiring-axum/ureq-proto)
+# MultiRing (io_uring + axum-ureq/ureq-proto)
 target/release/s3-axum --runtime multiring --root /path/to/d0 --root /path/to/d1 \
     --listen 127.0.0.1:9000 --workers 4
 

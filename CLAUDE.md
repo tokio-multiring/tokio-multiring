@@ -1,6 +1,6 @@
-# tokio-multiring, multiring-s3, multiring-axum and s3-axum
+# tokio-multiring, multiring-s3 and s3-axum
 
-Four crates in one workspace:
+Three crates in one workspace:
 
 - **`tokio-multiring`** (repo root): an io_uring reactor that drives a tokio
   runtime in place of tokio's own I/O driver, one ring per worker. Workers
@@ -10,17 +10,18 @@ Four crates in one workspace:
 - **`multiring-s3`** (`s3/`): hand-rolled S3-style object server built on it,
   speaking HTTP through the server half of ureq-proto. Kept as the zero-overhead
   reference baseline.
-- **`multiring-axum`** (`multiring-axum/`): serves any real `axum::Router`
-  (`tower_service::Service<Request<Body>, Response = Response<Body>>`) over
-  `tokio-multiring` and `ureq-proto` with a vendored axum-core body downcast API. Standard Axum
-  extractors, responses, and Tower middleware work unmodified; handlers can opt
-  into `DirectBody` (`FromRequest`, transparent fallback to `axum::body::Body`
-  on Hyper) and `DirectResponse` / `DirectWrite` (`IntoResponse`) for registered
-  buffers, coalesced head+body vectored sends, and `send_zc_vectored`.
+- **`axum-ureq`** is no longer here: the server that runs an `axum::Router`
+  over `ureq-proto` lives at `https://github.com/tokio-multiring/axum-ureq`
+  (checkout `~/axum-ureq`), generic over a `Transport`. This crate's
+  `axum-ureq` feature provides `MultiRingTransport` (`src/axum_transport.rs`),
+  which gives its handlers registered buffers, coalesced head+body vectored
+  sends, and `send_zc_vectored`. axum-ureq's tests run on that transport
+  through a dev-dependency on this repository, so a change to the transport
+  is tested by pushing here and running `cargo test` there.
 - **`s3-axum`** (`s3-axum/`): unified Axum S3 app (one `axum::Router`,
   middleware, `ListBuckets`/`ListObjectsV2`, optional AWS SigV4 + `aws-chunked`)
   running on **three** runtimes/backends: `--runtime multiring` (`tokio-multiring`
-  + `multiring-axum`, interrupt-driven `io_uring`, no IOPOLL threads),
+  + `axum-ureq`, interrupt-driven `io_uring`, no IOPOLL threads),
   `--runtime tokio` (standard Tokio mio/epoll + `axum::serve`/Hyper +
   `spawn_blocking`), and `--runtime tokio-uring` (mainline Tokio's experimental
   `io-uring` `tokio::fs` + `axum::serve`/Hyper). All three share the exact same
@@ -64,7 +65,8 @@ RUSTDOCFLAGS="--cfg tokio_unstable -D warnings" cargo doc --offline --workspace 
 | Crate | Source | Why |
 |---|---|---|
 | tokio | `https://github.com/tokio-multiring/tokio`, branch `io-reactor-wl` (`io-reactor` merged with `local-worker-v3` `ff2d7368`; `[patch.crates-io]` unifies axum/hyper-util onto it) | the reactor seam (`runtime::reactor::Reactor`, `Builder::io_reactor`) and upgraded worker-local tasks (`spawn_worker_local`, `run_on_each_worker`, `run_on_any_worker`, `worker_local_queue_interval`); uses stock crates.io `mio` |
-| axum-core | Vendored 0.5.6 | Shared downcast of the immediate body for adapter fast paths |
+| axum-ureq | `https://github.com/tokio-multiring/axum-ureq`, branch `main` | HTTP/1.1 server for axum Routers; `Cargo.lock` pins its revision, `cargo update -p axum-ureq` moves it |
+| axum-core | Vendored 0.5.6 | `Body::downcast_ref`, which axum-ureq's direct bodies need (tokio-rs/axum issue 4022) |
 | ureq-proto | Vendored from `algesten/ureq-proto` `main` (unreleased past 0.7.1) + a local request/response split patch | server state machine with HTTP/1.0 framing, strict transfer-encoding, any-final-status `Send100::reject`, chunked finish capacity check, and a vendored request/response split |
 
 ## Layout
@@ -78,6 +80,7 @@ src/op.rs        Operation enum (one variant per kind of I/O), Op future, Comple
 src/ops.rs       the public operations on MultiRing
 src/buffers.rs   BufferPool, FixedBuf
 src/net.rs       TcpListener, TcpStream: sockets in the mode the rings need
+src/axum_transport.rs  MultiRingTransport: axum-ureq's Transport over MultiRing (feature `axum-ureq`)
 src/plan.rs      Plan: which CPU each runtime thread runs on
 examples/disk_bench.rs   raw block-device benchmark (destructive, see below)
 examples/echo_server.rs  TCP echo server for outside load generators
@@ -90,11 +93,6 @@ s3/src/name.rs   bucket rules, key -> file name, placement hash
 s3/src/join.rs   join_all, and Started (poll once now, finish later)
 s3/src/main.rs   the binary and its flags
 s3/examples/load.rs      HTTP load generator
-
-multiring-axum/src/server.rs    HTTP/1.1 connection driver for axum Routers (worker-local via run_on_any_worker, idle_timeout)
-multiring-axum/src/incoming.rs  MultiRingIncoming (http_body::Body) and DirectBody (FromRequest fast path + Hyper fallback)
-multiring-axum/src/outgoing.rs  DirectWrite / DirectResponse / BodySink (coalesced head+body send_vectored, send_zero_copy)
-multiring-axum/src/conn.rs      buffered connection over MultiRing
 
 s3-axum/src/app.rs            unified Axum S3 Router, handlers, ListBuckets/ListObjectsV2, request-id/timing/SigV4 middleware
 s3-axum/src/sigv4.rs          AWS4-HMAC-SHA256 verification and streaming aws-chunked decoder (signed & unsigned, trailers)

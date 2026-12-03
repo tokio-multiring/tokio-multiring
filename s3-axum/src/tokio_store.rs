@@ -17,10 +17,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::DirectBody;
 use axum::body::Body;
 use bytes::Bytes;
 use http_body_util::BodyExt;
-use multiring_axum::DirectBody;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tokio::sync::Mutex;

@@ -2,8 +2,8 @@
 //!   1. `hyper`          — standard Tokio (mio) + `axum::serve` (Hyper)
 //!   2. `hyper-multiring` — same Hyper server and Tokio sockets, multiring reactor
 //!   3. `tokio-ureq`     — standard Tokio (mio) + `ureq-proto` over `tokio::net::TcpStream` (just drop Hyper!)
-//!   4. `multiring-body`   — `tokio-multiring` (`io_uring`) + `multiring-axum` (`ureq-proto`), standard `axum::body::Body`
-//!   5. `multiring-direct` — `tokio-multiring` (`io_uring`) + `multiring-axum` (`ureq-proto`), `DirectWrite` + `send_zc`
+//!   4. `multiring-body`   — `tokio-multiring` (`io_uring`) + `axum-ureq` (`ureq-proto`), standard `axum::body::Body`
+//!   5. `multiring-direct` — `tokio-multiring` (`io_uring`) + `axum-ureq` (`ureq-proto`), `DirectWrite` + `send_zc`
 //!
 //! `--sidecar` runs stacks 4 and 5 with the rings beside Tokio's own mio
 //! driver (`MultiRing::sidecar`) instead of as the runtime's I/O driver, which
@@ -26,17 +26,17 @@ use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, put};
 use axum::serve::ListenerExt;
+use axum_ureq::{Config as HttpConfig, DirectResponse, DirectWrite, Server, ZeroCopy};
 use bytes::{Bytes, BytesMut};
 use http::{HeaderValue, Request, StatusCode, header};
 use http_body::Body as HttpBody;
 use http_body_util::BodyExt;
-use multiring_axum::{
-    BodySink, Config as HttpConfig, DirectResponse, DirectWrite, Server, ZeroCopy,
-};
 use s3_axum::{Backend, MultiRingStore, TokioStore, router as s3_router};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio_multiring::{BufferPool, Domain, FixedBuf, Hyperthreads, MultiRing, Plan, Segment};
+use tokio_multiring::{
+    BufferPool, Domain, FixedBuf, Hyperthreads, MultiRing, MultiRingTransport, Plan, Segment,
+};
 use tower_service::Service;
 use ureq_proto::server::{RecvRequestResult, Reply, SendResponseResult};
 
@@ -290,10 +290,10 @@ struct MemDirectWriter {
     total: usize,
 }
 
-impl DirectWrite for MemDirectWriter {
+impl DirectWrite<MultiRingTransport> for MemDirectWriter {
     fn write_to<'a>(
         self: Box<Self>,
-        sink: &'a mut BodySink<'a>,
+        sink: &'a mut axum_ureq::BodySink<'a, MultiRingTransport>,
     ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>> {
         Box::pin(async move {
             let chunk = self.pool.buf_size();
@@ -516,7 +516,7 @@ fn main() -> io::Result<()> {
                         use_direct: stack == "multiring-direct",
                     })
                 } else if stack == "multiring-body" {
-                    // `multiring-axum` (ureq-proto + io_uring sockets) driving `TokioStore`!
+                    // `axum-ureq` (ureq-proto + io_uring sockets) driving `TokioStore`!
                     let store = TokioStore::open(
                         &roots,
                         128 * 1024,
@@ -537,11 +537,10 @@ fn main() -> io::Result<()> {
                     s3_router(Backend::MultiRing(store))
                 };
                 Server::new(
-                    multiring,
+                    MultiRingTransport::new(multiring, worker_local),
                     HttpConfig {
                         connections: 1024,
                         zero_copy,
-                        worker_local_connections: worker_local,
                         ..HttpConfig::default()
                     },
                 )?

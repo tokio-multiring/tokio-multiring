@@ -4,17 +4,19 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use axum::serve::ListenerExt;
-use multiring_axum::{Config as HttpConfig, Server, ZeroCopy};
+use axum_ureq::{Config as HttpConfig, Server, ZeroCopy};
 use s3_axum::{
     AppOptions, AuthConfig, Backend, MultiRingStore, TokioStore, TokioUringStore,
     router_with_options,
 };
-use tokio_multiring::{BufferPool, DiskConfig, Domain, Hyperthreads, MultiRing, Plan};
+use tokio_multiring::{
+    BufferPool, DiskConfig, Domain, Hyperthreads, MultiRing, MultiRingTransport, Plan,
+};
 
 const USAGE: &str = "\
 usage: s3-axum --runtime multiring|multiring-sidecar|tokio|tokio-uring --root DIR [--root DIR ...] [options]
 
-  --runtime MODE        multiring   (tokio-multiring io_uring + multiring-axum/ureq-proto)
+  --runtime MODE        multiring   (tokio-multiring io_uring + axum-ureq/ureq-proto)
                         multiring-sidecar (the same, with the rings beside Tokio's mio/epoll driver)
                         tokio       (standard Tokio mio/epoll + axum::serve + spawn_blocking)
                         tokio-uring (mainline Tokio io-uring fs + axum::serve/Hyper) [multiring]
@@ -274,11 +276,11 @@ fn run(opts: Options) -> std::io::Result<()> {
                 let http_cfg = HttpConfig {
                     connections: opts.connections,
                     zero_copy: opts.zero_copy,
-                    worker_local_connections: opts.worker_local_connections,
                     idle_timeout: opts.idle_timeout,
                     ..HttpConfig::default()
                 };
-                Server::new(multiring, http_cfg)?.listen(listener, app)?;
+                let transport = MultiRingTransport::new(multiring, opts.worker_local_connections);
+                Server::new(transport, http_cfg)?.listen(listener, app)?;
                 log::info!(
                     "s3-axum [{}] serving {roots_display:?} on http://{address} \
                      ({workers} workers in {domains} domains, {}, {})",

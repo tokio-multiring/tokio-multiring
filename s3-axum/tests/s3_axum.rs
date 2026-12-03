@@ -5,15 +5,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use axum::serve::ListenerExt;
+use axum_ureq::{Config as HttpConfig, Server, ZeroCopy};
 use hmac::{Hmac, Mac};
-use multiring_axum::{Config as HttpConfig, Server, ZeroCopy};
 use s3_axum::{
     AppOptions, AuthConfig, Backend, MultiRingStore, TokioStore, TokioUringStore, router,
     router_with_options,
 };
 use sha2::{Digest, Sha256};
 use tokio::runtime::{Builder, Runtime};
-use tokio_multiring::{BufferPool, MultiRing};
+use tokio_multiring::{BufferPool, MultiRing, MultiRingTransport};
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -89,12 +89,11 @@ impl RunningServer {
             };
             let app = router(backend);
             let server = Server::new(
-                multiring,
+                MultiRingTransport::new(multiring, true),
                 HttpConfig {
                     connections: 32,
                     head_buffer: 4096,
                     zero_copy,
-                    worker_local_connections: true,
                     idle_timeout: None,
                 },
             )
@@ -711,12 +710,11 @@ fn sigv4_and_aws_chunked_on_both_runtimes() {
             },
         );
         Server::new(
-            multiring,
+            MultiRingTransport::new(multiring, true),
             HttpConfig {
                 connections: 16,
                 head_buffer: 4096,
                 zero_copy: ZeroCopy::Always,
-                worker_local_connections: true,
                 idle_timeout: None,
             },
         )

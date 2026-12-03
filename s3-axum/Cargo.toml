@@ -10,6 +10,7 @@ publish = false
 
 [dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "query", "tokio"] }
+axum-ureq = { git = "https://github.com/tokio-multiring/axum-ureq", branch = "main", default-features = false }
 bytes = "1"
 futures-core = "0.3"
 hex = "0.4"
@@ -21,10 +22,9 @@ libc = "0.2"
 log = "0.4"
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.10"
-multiring-axum = { path = "../multiring-axum" }
 subtle = "2"
 tokio = { git = "https://github.com/tokio-multiring/tokio", branch = "io-reactor-wl", features = ["fs", "io-uring", "io-util", "macros", "net", "rt-multi-thread", "sync", "time", "worker-local"] }
-tokio-multiring = { path = ".." }
+tokio-multiring = { path = "..", features = ["axum-ureq"] }
 
 [dev-dependencies]
 tower-service = "0.3"

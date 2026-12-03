@@ -1,5 +1,5 @@
 //! `tokio-multiring` (`io_uring`) storage backend with registered buffers,
-//! `O_DIRECT` striped files, and zero-copy sends through `multiring-axum`.
+//! `O_DIRECT` striped files, and zero-copy sends through `axum-ureq`.
 
 use std::collections::VecDeque;
 use std::ffi::CString;
@@ -13,12 +13,17 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use axum_ureq::{BodyError, DirectWrite};
 use http_body_util::BodyExt;
-use multiring_axum::{BodyError, BodySink, DirectBody, DirectWrite, MultiRingDirectBody};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tokio::sync::Mutex;
-use tokio_multiring::{BufferPool, FixedBuf, MultiRing, Reclaim};
+use tokio_multiring::{BufferPool, FixedBuf, MultiRing, MultiRingTransport, Reclaim};
+
+use crate::DirectBody;
+
+type BodySink<'a> = axum_ureq::BodySink<'a, MultiRingTransport>;
+type DirectReader = axum_ureq::DirectReader<MultiRingTransport>;
 
 use crate::error::{ApiError, StoreError};
 use crate::join::{Started, join_all};
@@ -844,7 +849,7 @@ impl MultiRingStore {
     }
 
     /// Stores an object from a [`DirectBody`], taking the direct io_uring
-    /// `recv_vectored` fast path when served by `multiring-axum`.
+    /// `recv_vectored` fast path when served by `axum-ureq`.
     pub(crate) async fn put_object(
         &self,
         object: &Object,
@@ -944,7 +949,7 @@ impl MultiRingStore {
     /// Single-write fast path for small single-part objects (`<= stripe_unit`).
     async fn put_small_direct(
         &self,
-        direct: &mut MultiRingDirectBody,
+        direct: &mut DirectReader,
         upload: &mut Upload,
         len: usize,
         expected_sha256: Option<[u8; 32]>,
@@ -1044,7 +1049,7 @@ impl MultiRingStore {
 
     async fn receive_direct(
         &self,
-        direct: &mut MultiRingDirectBody,
+        direct: &mut DirectReader,
         upload: &mut Upload,
         expected_sha256: Option<[u8; 32]>,
     ) -> Result<Vec<FixedBuf>, StoreError> {
@@ -1130,7 +1135,7 @@ impl MultiRingStore {
 
     async fn receive_direct_aws_chunked(
         &self,
-        direct: &mut MultiRingDirectBody,
+        direct: &mut DirectReader,
         upload: &mut Upload,
         spec: AwsChunkedSpec,
     ) -> Result<Vec<FixedBuf>, StoreError> {
@@ -1346,7 +1351,7 @@ pub(crate) struct MultiRingObjectWriter {
     range: Range<u64>,
 }
 
-impl DirectWrite for MultiRingObjectWriter {
+impl DirectWrite<MultiRingTransport> for MultiRingObjectWriter {
     fn write_to<'a>(
         self: Box<Self>,
         sink: &'a mut BodySink<'a>,

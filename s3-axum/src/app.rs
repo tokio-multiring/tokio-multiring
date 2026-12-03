@@ -1,5 +1,5 @@
 //! Unified Axum S3 router, handlers, and middleware running identically on BOTH:
-//! - `tokio-multiring` + `multiring-axum` (`io_uring` + `ureq-proto`, zero-copy &
+//! - `tokio-multiring` + `axum-ureq` (`io_uring` + `ureq-proto`, zero-copy &
 //!   registered buffers via `DirectBody` / `DirectResponse`), and
 //! - standard Tokio + `axum::serve` (Hyper HTTP/1.1 + `spawn_blocking` I/O).
 
@@ -14,10 +14,11 @@ use axum::extract::{FromRequest, Query, Request, State};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, put};
+use axum_ureq::DirectResponse;
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri, header};
-use multiring_axum::{DirectBody, DirectResponse};
 use serde::Deserialize;
 
+use crate::DirectBody;
 use crate::date;
 use crate::error::{ApiError, StoreError};
 use crate::multiring_store::{MultiRingStore, MultiRingStored};
@@ -117,7 +118,7 @@ pub fn router_with_options(backend: Backend, options: AppOptions) -> Router {
     };
 
     // Real Axum middleware layer that runs on every request on BOTH runtimes
-    // while leaving `DirectBody` and `DirectResponse` intact on multiring-axum.
+    // while leaving `DirectBody` and `DirectResponse` intact on axum-ureq.
     let trace = options.trace;
     app.layer(middleware::from_fn(move |req: Request, next: Next| {
         let runtime_header = runtime_header.clone();
