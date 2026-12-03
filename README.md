@@ -189,10 +189,10 @@ not open-loop latency under a fixed offered request rate.
 
 This is an experimental systems workspace (`publish = false`, Linux-only, Rust 1.85+, `--cfg tokio_unstable` configured in `.cargo/config.toml`).
 
-The workspace uses a Tokio fork and two vendored dependency patches.
+The workspace uses a Tokio fork, a ureq-proto branch, and a vendored axum-core patch.
 
 - **[`tokio-multiring/tokio`](https://github.com/tokio-multiring/tokio)** (`io-reactor-wl` branch) — adds the unstable `runtime::reactor::Reactor` / `Builder::io_reactor` seam and worker-local placement APIs (`run_on_each_worker`, `run_on_any_worker`) on top of stock crates.io `mio`.
-- **[`algesten/ureq-proto`](https://github.com/algesten/ureq-proto)** (`main`, unreleased past 0.7.1) — the vendored snapshot adds independent request decoding and response encoding.
+- **[`tokio-multiring/ureq-proto`](https://github.com/tokio-multiring/ureq-proto)** (`server-split` branch) — [`algesten/ureq-proto`](https://github.com/algesten/ureq-proto) `main` (unreleased past 0.7.1) plus independent request decoding and response encoding.
 - **[`tokio-multiring/axum-ureq`](https://github.com/tokio-multiring/axum-ureq)** (`main`) — the HTTP/1.1 server that runs `axum::Router`s; this crate's `axum-ureq` feature provides its `MultiRingTransport`.
 - **axum-core 0.5.6** — the vendored snapshot adds shared downcasting for the immediate body passed to `Body::new`. This lets axum-ureq recognize its own body and honor middleware wrappers and replacements.
 

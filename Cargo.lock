@@ -68,7 +68,7 @@ dependencies = [
  "log",
  "tokio",
  "tower-service",
- "ureq-proto 0.7.1 (git+https://github.com/tokio-multiring/ureq-proto?branch=server-split)",
+ "ureq-proto",
 ]
 
 [[package]]
@@ -338,7 +338,7 @@ dependencies = [
  "log",
  "tokio",
  "tokio-multiring",
- "ureq-proto 0.7.1",
+ "ureq-proto",
 ]
 
 [[package]]
@@ -398,7 +398,7 @@ dependencies = [
  "tokio",
  "tokio-multiring",
  "tower-service",
- "ureq-proto 0.7.1",
+ "ureq-proto",
 ]
 
 [[package]]
@@ -588,16 +588,6 @@ name = "unicode-ident"
 version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
-
-[[package]]
-name = "ureq-proto"
-version = "0.7.1"
-dependencies = [
- "base64",
- "http",
- "httparse",
- "log",
-]
 
 [[package]]
 name = "ureq-proto"

@@ -67,7 +67,7 @@ RUSTDOCFLAGS="--cfg tokio_unstable -D warnings" cargo doc --offline --workspace 
 | tokio | `https://github.com/tokio-multiring/tokio`, branch `io-reactor-wl` (`io-reactor` merged with `local-worker-v3` `ff2d7368`; `[patch.crates-io]` unifies axum/hyper-util onto it) | the reactor seam (`runtime::reactor::Reactor`, `Builder::io_reactor`) and upgraded worker-local tasks (`spawn_worker_local`, `run_on_each_worker`, `run_on_any_worker`, `worker_local_queue_interval`); uses stock crates.io `mio` |
 | axum-ureq | `https://github.com/tokio-multiring/axum-ureq`, branch `main` | HTTP/1.1 server for axum Routers; `Cargo.lock` pins its revision, `cargo update -p axum-ureq` moves it |
 | axum-core | Vendored 0.5.6 | `Body::downcast_ref`, which axum-ureq's direct bodies need (tokio-rs/axum issue 4022) |
-| ureq-proto | Vendored from `algesten/ureq-proto` `main` (unreleased past 0.7.1) + a local request/response split patch | server state machine with HTTP/1.0 framing, strict transfer-encoding, any-final-status `Send100::reject`, chunked finish capacity check, and a vendored request/response split |
+| ureq-proto | `https://github.com/tokio-multiring/ureq-proto`, branch `server-split`: `algesten/ureq-proto` `main` (unreleased past 0.7.1) + one commit, the request/response split. The same source axum-ureq uses, so the workspace builds one copy | server state machine with HTTP/1.0 framing, strict transfer-encoding, any-final-status `Send100::reject`, chunked finish capacity check, and the request/response split |
 
 ## Layout
 
